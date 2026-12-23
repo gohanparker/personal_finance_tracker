@@ -1,0 +1,58 @@
+config {
+  type: "table",
+  schema: "finance_marts",
+  name: "mart_budget_vs_actual",
+  description: "Monthly category budget compared with posted expense transactions.",
+  assertions: {
+    uniqueKey: ["household_id", "budget_month", "category_id", "currency"],
+    nonNull: ["household_id", "budget_month", "category_id", "currency"]
+  },
+  bigquery: {
+    partitionBy: "budget_month",
+    clusterBy: ["household_id", "category_id"]
+  },
+  tags: ["daily", "mart", "looker"]
+}
+
+WITH budgets AS (
+  SELECT
+    LOWER(TRIM(household_id)) AS household_id,
+    budget_month,
+    LOWER(TRIM(category_id)) AS category_id,
+    UPPER(TRIM(currency)) AS currency,
+    SUM(budget_amount) AS budget_amount
+  FROM ${ref("budgets")}
+  GROUP BY household_id, budget_month, category_id, currency
+),
+actuals AS (
+  SELECT
+    household_id,
+    transaction_month AS budget_month,
+    category_id,
+    currency,
+    SUM(expense_amount) AS actual_amount
+  FROM ${ref("fct_transactions")}
+  WHERE transaction_type = 'expense' AND status = 'posted'
+  GROUP BY household_id, budget_month, category_id, currency
+)
+SELECT
+  COALESCE(b.household_id, a.household_id) AS household_id,
+  COALESCE(b.budget_month, a.budget_month) AS budget_month,
+  COALESCE(b.category_id, a.category_id) AS category_id,
+  COALESCE(c.category_name, 'Uncategorized') AS category_name,
+  COALESCE(c.parent_category, 'Uncategorized') AS parent_category,
+  COALESCE(b.currency, a.currency) AS currency,
+  COALESCE(b.budget_amount, 0) AS budget_amount,
+  COALESCE(a.actual_amount, 0) AS actual_amount,
+  COALESCE(b.budget_amount, 0) - COALESCE(a.actual_amount, 0) AS remaining_amount,
+  SAFE_DIVIDE(COALESCE(a.actual_amount, 0), NULLIF(COALESCE(b.budget_amount, 0), 0)) AS budget_used_ratio,
+  CASE
+    WHEN COALESCE(b.budget_amount, 0) = 0 AND COALESCE(a.actual_amount, 0) > 0 THEN 'unbudgeted'
+    WHEN COALESCE(a.actual_amount, 0) > COALESCE(b.budget_amount, 0) THEN 'over_budget'
+    ELSE 'on_track'
+  END AS budget_status
+FROM budgets AS b
+FULL OUTER JOIN actuals AS a USING (household_id, budget_month, category_id, currency)
+LEFT JOIN ${ref("dim_categories")} AS c
+  ON COALESCE(b.household_id, a.household_id) = c.household_id
+  AND COALESCE(b.category_id, a.category_id) = c.category_id

@@ -1,0 +1,26 @@
+config {
+  type: "view",
+  schema: "finance_staging",
+  name: "dim_accounts",
+  description: "Latest valid account record per household and account.",
+  assertions: {
+    uniqueKey: ["household_id", "account_id"],
+    nonNull: ["household_id", "account_id", "account_name", "account_type", "currency"]
+  },
+  tags: ["daily", "staging"]
+}
+
+SELECT
+  LOWER(TRIM(household_id)) AS household_id,
+  LOWER(TRIM(account_id)) AS account_id,
+  TRIM(account_name) AS account_name,
+  LOWER(TRIM(account_type)) AS account_type,
+  UPPER(TRIM(currency)) AS currency,
+  NULLIF(TRIM(institution), '') AS institution,
+  is_active,
+  updated_at
+FROM ${ref("accounts")}
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY LOWER(TRIM(household_id)), LOWER(TRIM(account_id))
+  ORDER BY updated_at DESC
+) = 1

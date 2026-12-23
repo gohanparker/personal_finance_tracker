@@ -1,0 +1,63 @@
+config {
+  type: "incremental",
+  schema: "finance_staging",
+  name: "stg_transactions",
+  description: "Typed, normalised, and deduplicated transactions.",
+  uniqueKey: ["transaction_id"],
+  assertions: {
+    uniqueKey: ["transaction_id"],
+    nonNull: ["transaction_id", "household_id", "account_id", "transaction_date", "transaction_month", "transaction_type", "amount", "currency", "loaded_at"],
+    rowConditions: [
+      "amount > 0",
+      "transaction_type IN ('income', 'expense', 'transfer')",
+      "status IN ('posted', 'pending')",
+      "currency = UPPER(currency)"
+    ]
+  },
+  bigquery: {
+    partitionBy: "transaction_month",
+    clusterBy: ["transaction_id", "household_id", "account_id", "category_id"]
+  },
+  tags: ["daily", "staging"]
+}
+
+WITH source AS (
+  SELECT *
+  FROM ${ref("transactions")}
+  ${when(incremental(), `WHERE loaded_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)`)}
+),
+normalised AS (
+  SELECT
+    TRIM(transaction_id) AS transaction_id,
+    LOWER(TRIM(household_id)) AS household_id,
+    LOWER(TRIM(account_id)) AS account_id,
+    transaction_date,
+    DATE_TRUNC(transaction_date, MONTH) AS transaction_month,
+    NULLIF(TRIM(description), '') AS description,
+    NULLIF(TRIM(counterparty), '') AS counterparty,
+    COALESCE(NULLIF(LOWER(REGEXP_REPLACE(TRIM(category_input), r'[^a-zA-Z0-9]+', '_')), ''), 'uncategorized') AS category_id,
+    LOWER(TRIM(transaction_type)) AS transaction_type,
+    amount,
+    CASE LOWER(TRIM(transaction_type))
+      WHEN 'income' THEN amount
+      WHEN 'expense' THEN -amount
+      ELSE 0
+    END AS signed_amount,
+    UPPER(TRIM(currency)) AS currency,
+    LOWER(TRIM(status)) AS status,
+    LOWER(TRIM(source_system)) AS source_system,
+    NULLIF(TRIM(source_record_id), '') AS source_record_id,
+    NULLIF(TRIM(source_file_uri), '') AS source_file_uri,
+    NULLIF(TRIM(notes), '') AS notes,
+    loaded_at,
+    source_payload,
+    TO_HEX(SHA256(CONCAT(TRIM(transaction_id), '|', CAST(transaction_date AS STRING), '|', CAST(amount AS STRING), '|', LOWER(TRIM(transaction_type))))) AS record_hash
+  FROM source
+),
+deduplicated AS (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY transaction_id ORDER BY loaded_at DESC) AS row_num
+  FROM normalised
+)
+SELECT * EXCEPT (row_num)
+FROM deduplicated
+WHERE row_num = 1

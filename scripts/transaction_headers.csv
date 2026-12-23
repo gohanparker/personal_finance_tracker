@@ -1,0 +1,2 @@
+transaction_date,account_id,description,counterparty,category_input,transaction_type,amount,currency,status,notes,source_record_id,transaction_id,synced_at,sync_error
+

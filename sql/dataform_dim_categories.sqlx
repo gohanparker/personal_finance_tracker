@@ -1,0 +1,27 @@
+config {
+  type: "view",
+  schema: "finance_staging",
+  name: "dim_categories",
+  description: "Latest category configuration per household.",
+  assertions: {
+    uniqueKey: ["household_id", "category_id"],
+    nonNull: ["household_id", "category_id", "category_name", "category_group"]
+  },
+  tags: ["daily", "staging"]
+}
+
+SELECT
+  LOWER(TRIM(household_id)) AS household_id,
+  LOWER(TRIM(category_id)) AS category_id,
+  TRIM(category_name) AS category_name,
+  NULLIF(TRIM(parent_category), '') AS parent_category,
+  LOWER(TRIM(category_group)) AS category_group,
+  NULLIF(TRIM(match_pattern), '') AS match_pattern,
+  COALESCE(priority, 9999) AS priority,
+  is_active,
+  updated_at
+FROM ${ref("categories")}
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY LOWER(TRIM(household_id)), LOWER(TRIM(category_id))
+  ORDER BY updated_at DESC
+) = 1

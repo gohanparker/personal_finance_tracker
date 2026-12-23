@@ -1,0 +1,48 @@
+config {
+  type: "incremental",
+  schema: "finance_marts",
+  name: "fct_transactions",
+  description: "Curated transaction fact table for reporting and drill-through.",
+  uniqueKey: ["transaction_id"],
+  assertions: {
+    uniqueKey: ["transaction_id"],
+    nonNull: ["transaction_id", "household_id", "account_id", "transaction_date", "transaction_month", "transaction_type", "amount", "signed_amount", "currency"],
+    rowConditions: ["amount > 0"]
+  },
+  bigquery: {
+    partitionBy: "transaction_month",
+    clusterBy: ["transaction_id", "household_id", "category_id", "account_id"]
+  },
+  tags: ["daily", "mart"]
+}
+
+SELECT
+  t.transaction_id,
+  t.household_id,
+  t.account_id,
+  a.account_name,
+  a.account_type,
+  t.transaction_date,
+  t.transaction_month,
+  t.description,
+  t.counterparty,
+  t.category_id,
+  COALESCE(c.category_name, 'Uncategorized') AS category_name,
+  COALESCE(c.parent_category, 'Uncategorized') AS parent_category,
+  t.transaction_type,
+  t.amount,
+  t.signed_amount,
+  IF(t.transaction_type = 'income', t.amount, 0) AS income_amount,
+  IF(t.transaction_type = 'expense', t.amount, 0) AS expense_amount,
+  IF(t.transaction_type = 'transfer', t.amount, 0) AS transfer_amount,
+  t.currency,
+  t.status,
+  t.source_system,
+  t.source_record_id,
+  t.notes,
+  t.loaded_at,
+  t.record_hash
+FROM ${ref("stg_transactions")} AS t
+LEFT JOIN ${ref("dim_accounts")} AS a USING (household_id, account_id)
+LEFT JOIN ${ref("dim_categories")} AS c USING (household_id, category_id)
+${when(incremental(), `WHERE t.loaded_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)`)}

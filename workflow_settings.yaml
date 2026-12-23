@@ -1,0 +1,6 @@
+defaultProject: CHANGE_ME_GCP_PROJECT
+defaultDataset: finance_marts
+defaultAssertionDataset: finance_assertions
+defaultLocation: australia-southeast1
+dataformCoreVersion: 3.0.43
+

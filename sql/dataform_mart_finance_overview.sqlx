@@ -1,0 +1,69 @@
+config {
+  type: "table",
+  schema: "finance_marts",
+  name: "mart_finance_overview",
+  description: "One monthly row per household and currency for Looker Studio scorecards and trends.",
+  assertions: {
+    uniqueKey: ["household_id", "report_month", "currency"],
+    nonNull: ["household_id", "report_month", "currency"]
+  },
+  bigquery: {
+    partitionBy: "report_month",
+    clusterBy: ["household_id", "currency"]
+  },
+  tags: ["daily", "mart", "looker"]
+}
+
+WITH budget_monthly AS (
+  SELECT
+    household_id,
+    budget_month,
+    currency,
+    SUM(budget_amount) AS budget_amount,
+    SUM(actual_amount) AS budget_actual_amount,
+    SUM(remaining_amount) AS budget_remaining_amount,
+    COUNTIF(budget_status = 'over_budget') AS over_budget_category_count,
+    COUNTIF(budget_status = 'unbudgeted') AS unbudgeted_category_count
+  FROM ${ref("mart_budget_vs_actual")}
+  GROUP BY household_id, budget_month, currency
+),
+net_worth_monthly AS (
+  SELECT
+    household_id,
+    DATE_TRUNC(snapshot_date, MONTH) AS snapshot_month,
+    currency,
+    ARRAY_AGG(STRUCT(snapshot_date, total_assets, total_liabilities, net_worth) ORDER BY snapshot_date DESC LIMIT 1)[OFFSET(0)] AS latest
+  FROM ${ref("mart_net_worth")}
+  GROUP BY household_id, snapshot_month, currency
+),
+month_keys AS (
+  SELECT household_id, transaction_month AS report_month, currency FROM ${ref("mart_monthly_cashflow")}
+  UNION DISTINCT
+  SELECT household_id, budget_month AS report_month, currency FROM budget_monthly
+  UNION DISTINCT
+  SELECT household_id, snapshot_month AS report_month, currency FROM net_worth_monthly
+)
+SELECT
+  k.household_id,
+  k.report_month,
+  k.currency,
+  COALESCE(c.income_amount, 0) AS income_amount,
+  COALESCE(c.expense_amount, 0) AS expense_amount,
+  COALESCE(c.net_cashflow_amount, 0) AS net_cashflow_amount,
+  COALESCE(c.savings_rate, 0) AS savings_rate,
+  COALESCE(b.budget_amount, 0) AS budget_amount,
+  COALESCE(b.budget_actual_amount, 0) AS budget_actual_amount,
+  COALESCE(b.budget_remaining_amount, 0) AS budget_remaining_amount,
+  COALESCE(b.over_budget_category_count, 0) AS over_budget_category_count,
+  COALESCE(b.unbudgeted_category_count, 0) AS unbudgeted_category_count,
+  n.latest.total_assets AS total_assets,
+  n.latest.total_liabilities AS total_liabilities,
+  n.latest.net_worth AS net_worth
+FROM month_keys AS k
+LEFT JOIN ${ref("mart_monthly_cashflow")} AS c
+  ON k.household_id = c.household_id AND k.report_month = c.transaction_month AND k.currency = c.currency
+LEFT JOIN budget_monthly AS b
+  ON k.household_id = b.household_id AND k.report_month = b.budget_month AND k.currency = b.currency
+LEFT JOIN net_worth_monthly AS n
+  ON k.household_id = n.household_id AND k.report_month = n.snapshot_month AND k.currency = n.currency
+

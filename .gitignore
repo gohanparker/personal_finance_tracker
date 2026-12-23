@@ -1,0 +1,11 @@
+.dataform/
+node_modules/
+*.local
+*.tmp
+outputs/
+.env
+__pycache__/
+.pytest_cache/
+ingestion_placeholder.tmp
+.venv-local/
+local_data/

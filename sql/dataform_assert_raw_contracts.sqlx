@@ -1,0 +1,24 @@
+config {
+  type: "assertion",
+  name: "assert_raw_contracts",
+  description: "Fails when raw finance inputs violate core data contracts.",
+  tags: ["daily", "quality"]
+}
+
+SELECT 'transaction' AS record_type, transaction_id AS record_id, 'invalid transaction' AS reason
+FROM ${ref("transactions")}
+WHERE amount <= 0
+  OR LOWER(TRIM(transaction_type)) NOT IN ('income', 'expense', 'transfer')
+  OR NOT REGEXP_CONTAINS(UPPER(TRIM(currency)), r'^[A-Z]{3}$')
+
+UNION ALL
+
+SELECT 'budget', CONCAT(household_id, '|', CAST(budget_month AS STRING), '|', category_id), 'invalid budget'
+FROM ${ref("budgets")}
+WHERE budget_amount < 0 OR budget_month != DATE_TRUNC(budget_month, MONTH)
+
+UNION ALL
+
+SELECT 'balance_snapshot', CONCAT(household_id, '|', CAST(snapshot_date AS STRING), '|', account_id), 'negative balance input'
+FROM ${ref("account_balance_snapshots")}
+WHERE balance < 0

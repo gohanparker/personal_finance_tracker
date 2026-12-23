@@ -1,0 +1,28 @@
+config {
+  type: "assertion",
+  name: "assert_reference_integrity",
+  description: "Fails when transactions or snapshots reference accounts that do not exist.",
+  tags: ["daily", "quality"]
+}
+
+SELECT
+  'transaction_account' AS relationship,
+  t.household_id,
+  t.transaction_id AS record_id,
+  t.account_id AS missing_key
+FROM ${ref("stg_transactions")} AS t
+LEFT JOIN ${ref("dim_accounts")} AS a USING (household_id, account_id)
+WHERE a.account_id IS NULL
+
+UNION ALL
+
+SELECT
+  'snapshot_account',
+  LOWER(TRIM(s.household_id)),
+  CONCAT(CAST(s.snapshot_date AS STRING), '|', s.account_id),
+  LOWER(TRIM(s.account_id))
+FROM ${ref("account_balance_snapshots")} AS s
+LEFT JOIN ${ref("dim_accounts")} AS a
+  ON LOWER(TRIM(s.household_id)) = a.household_id
+  AND LOWER(TRIM(s.account_id)) = a.account_id
+WHERE a.account_id IS NULL

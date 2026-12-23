@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import duckdb
+import pandas as pd
+import streamlit as st
+
+
+DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "local_data"
+DATA_DIR = Path(os.getenv("FINANCE_DATA_DIR", str(DEFAULT_DATA_DIR))).resolve()
+DATABASE_PATH = DATA_DIR / "finance.duckdb"
+
+
+st.set_page_config(page_title="Personal Finance", page_icon="💰", layout="wide")
+st.title("Personal Finance")
+
+if not DATABASE_PATH.exists():
+    st.info(f"No database exists yet. Run setup and drop a CSV or PDF into: {DATA_DIR / 'Inbox'}")
+    st.stop()
+
+
+@st.cache_data(ttl=5)
+def load_dashboard_data(database_path: str):
+    connection = duckdb.connect(database_path, read_only=True)
+    try:
+        filter_values = connection.execute(
+            """
+            SELECT
+              MIN(transaction_date) AS min_date,
+              MAX(transaction_date) AS max_date,
+              LIST_SORT(LIST(DISTINCT account_id)) AS accounts,
+              LIST_SORT(LIST(DISTINCT currency)) AS currencies
+            FROM v_transactions
+            """
+        ).fetchone()
+        transactions = connection.execute(
+            """
+            SELECT
+              transaction_date, account_id, description, counterparty, category_id,
+              transaction_type, amount, signed_amount, currency, source_system
+            FROM v_transactions
+            ORDER BY transaction_date DESC, loaded_at DESC
+            """
+        ).fetchdf()
+        imports = connection.execute(
+            """
+            SELECT
+              completed_at, file_name, status, parser, transaction_count,
+              error_code, error_message, processing_seconds
+            FROM mart_ingestion_status
+            ORDER BY completed_at DESC
+            LIMIT 500
+            """
+        ).fetchdf()
+        return filter_values, transactions, imports
+    finally:
+        connection.close()
+
+
+try:
+    filter_values, all_transactions, imports = load_dashboard_data(str(DATABASE_PATH))
+except duckdb.Error as exc:
+    st.warning(f"The database is briefly busy processing a file. Refresh in a few seconds. ({exc})")
+    st.stop()
+
+min_date, max_date, accounts, currencies = filter_values
+accounts = list(accounts or [])
+currencies = list(currencies or [])
+
+with st.sidebar:
+    st.header("Filters")
+    selected_account = st.selectbox("Account", ["All", *accounts])
+    selected_currency = st.selectbox("Currency", currencies or ["AUD"])
+    if min_date and max_date:
+        selected_dates = st.date_input(
+            "Transaction dates", value=(min_date, max_date), min_value=min_date, max_value=max_date
+        )
+    else:
+        selected_dates = ()
+    if st.button("Refresh now", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+filtered = all_transactions.copy()
+if selected_currency:
+    filtered = filtered[filtered["currency"] == selected_currency]
+if selected_account != "All":
+    filtered = filtered[filtered["account_id"] == selected_account]
+if isinstance(selected_dates, tuple) and len(selected_dates) == 2:
+    start_date, end_date = selected_dates
+    dates = pd.to_datetime(filtered["transaction_date"]).dt.date
+    filtered = filtered[(dates >= start_date) & (dates <= end_date)]
+
+overview_tab, transactions_tab, imports_tab = st.tabs(["Overview", "Transactions", "Imports"])
+
+with overview_tab:
+    income = filtered.loc[filtered["transaction_type"] == "income", "amount"].sum()
+    expenses = filtered.loc[filtered["transaction_type"] == "expense", "amount"].sum()
+    net = income - expenses
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Income", f"{selected_currency} {income:,.2f}")
+    col2.metric("Expenses", f"{selected_currency} {expenses:,.2f}")
+    col3.metric("Net cash flow", f"{selected_currency} {net:,.2f}")
+    col4.metric("Transactions", f"{len(filtered):,}")
+
+    if filtered.empty:
+        st.info(f"Drop a bank CSV or PDF into {DATA_DIR / 'Inbox'} to populate the dashboard.")
+    else:
+        chart_data = filtered.copy()
+        chart_data["month"] = pd.to_datetime(chart_data["transaction_date"]).dt.to_period("M").dt.to_timestamp()
+        chart_data["income"] = chart_data["amount"].where(chart_data["transaction_type"] == "income", 0)
+        chart_data["expenses"] = chart_data["amount"].where(chart_data["transaction_type"] == "expense", 0)
+        monthly = chart_data.groupby("month", as_index=True)[["income", "expenses"]].sum()
+        st.subheader("Monthly cash flow")
+        st.bar_chart(monthly)
+
+        categories = (
+            filtered[filtered["transaction_type"] == "expense"]
+            .groupby("category_id", as_index=True)["amount"]
+            .sum()
+            .sort_values(ascending=False)
+            .head(15)
+        )
+        st.subheader("Spending by category")
+        st.bar_chart(categories)
+
+with transactions_tab:
+    st.dataframe(filtered, use_container_width=True, hide_index=True)
+
+with imports_tab:
+    processed_count = int((imports["status"] == "processed").sum()) if not imports.empty else 0
+    review_count = int((imports["status"] == "needs_review").sum()) if not imports.empty else 0
+    duplicate_count = int((imports["status"] == "duplicate").sum()) if not imports.empty else 0
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Processed files", processed_count)
+    col2.metric("Needs review", review_count)
+    col3.metric("Duplicates skipped", duplicate_count)
+    st.dataframe(imports, use_container_width=True, hide_index=True)
+

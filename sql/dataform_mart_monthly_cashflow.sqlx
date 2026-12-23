@@ -1,0 +1,31 @@
+config {
+  type: "table",
+  schema: "finance_marts",
+  name: "mart_monthly_cashflow",
+  description: "Monthly income, expenses, net cash flow, and savings rate.",
+  assertions: {
+    uniqueKey: ["household_id", "transaction_month", "currency"],
+    nonNull: ["household_id", "transaction_month", "currency"]
+  },
+  bigquery: {
+    partitionBy: "transaction_month",
+    clusterBy: ["household_id", "currency"]
+  },
+  tags: ["daily", "mart", "looker"]
+}
+
+SELECT
+  household_id,
+  transaction_month,
+  currency,
+  SUM(income_amount) AS income_amount,
+  SUM(expense_amount) AS expense_amount,
+  SUM(signed_amount) AS net_cashflow_amount,
+  SAFE_DIVIDE(SUM(signed_amount), NULLIF(SUM(income_amount), 0)) AS savings_rate,
+  COUNTIF(transaction_type = 'income') AS income_transaction_count,
+  COUNTIF(transaction_type = 'expense') AS expense_transaction_count,
+  COUNTIF(transaction_type = 'transfer') AS transfer_transaction_count
+FROM ${ref("fct_transactions")}
+WHERE status = 'posted'
+GROUP BY household_id, transaction_month, currency
+

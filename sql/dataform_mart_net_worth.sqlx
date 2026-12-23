@@ -1,0 +1,44 @@
+config {
+  type: "table",
+  schema: "finance_marts",
+  name: "mart_net_worth",
+  description: "Net worth derived from dated account balance snapshots.",
+  assertions: {
+    uniqueKey: ["household_id", "snapshot_date", "currency"],
+    nonNull: ["household_id", "snapshot_date", "currency"]
+  },
+  bigquery: {
+    partitionBy: "snapshot_date",
+    clusterBy: ["household_id", "currency"]
+  },
+  tags: ["daily", "mart", "looker"]
+}
+
+WITH snapshots AS (
+  SELECT
+    LOWER(TRIM(s.household_id)) AS household_id,
+    LOWER(TRIM(s.account_id)) AS account_id,
+    s.snapshot_date,
+    s.balance,
+    UPPER(TRIM(s.currency)) AS currency,
+    a.account_name,
+    a.account_type
+  FROM ${ref("account_balance_snapshots")} AS s
+  LEFT JOIN ${ref("dim_accounts")} AS a
+    ON LOWER(TRIM(s.household_id)) = a.household_id
+    AND LOWER(TRIM(s.account_id)) = a.account_id
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY LOWER(TRIM(s.household_id)), LOWER(TRIM(s.account_id)), s.snapshot_date
+    ORDER BY s.loaded_at DESC
+  ) = 1
+)
+SELECT
+  household_id,
+  snapshot_date,
+  currency,
+  SUM(IF(account_type IN ('credit_card', 'loan', 'mortgage'), 0, balance)) AS total_assets,
+  SUM(IF(account_type IN ('credit_card', 'loan', 'mortgage'), balance, 0)) AS total_liabilities,
+  SUM(IF(account_type IN ('credit_card', 'loan', 'mortgage'), -balance, balance)) AS net_worth,
+  COUNT(*) AS account_count
+FROM snapshots
+GROUP BY household_id, snapshot_date, currency

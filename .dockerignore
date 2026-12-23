@@ -1,0 +1,16 @@
+.git/
+.dataform/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+docs/
+sql/
+LOOKER_STUDIO.md
+README.md
+workflow_settings.yaml
+scripts/Code.gs
+scripts/appsscript.json
+scripts/*.ps1
+scripts/test_*.py
+
