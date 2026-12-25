@@ -3,7 +3,7 @@
 # the local finance database. Linux/macOS counterpart of setup-local.ps1.
 #
 # Usage: ./scripts/setup-local.sh
-#        PYTHON_COMMAND=python3.12 ./scripts/setup-local.sh
+#        PYTHON_COMMAND=python3.14 ./scripts/setup-local.sh
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

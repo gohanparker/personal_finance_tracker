@@ -8,7 +8,7 @@ $venvPath = Join-Path $repoRoot '.venv-local'
 $venvPython = Join-Path $venvPath 'Scripts\python.exe'
 
 if (-not (Get-Command $PythonCommand -ErrorAction SilentlyContinue)) {
-  throw "Python was not found. Install Python 3.10 or newer, then rerun this script."
+  throw "Python was not found. Install Python 3.11 or newer, then rerun this script."
 }
 
 if (-not (Test-Path -LiteralPath $venvPython)) {

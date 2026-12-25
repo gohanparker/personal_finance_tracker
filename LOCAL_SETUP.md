@@ -39,7 +39,7 @@ Linux/macOS (bash):
 ./scripts/setup-local.sh
 ```
 
-Set `PYTHON_COMMAND` (for example `PYTHON_COMMAND=python3.12 ./scripts/setup-local.sh`) if `python3` is not the interpreter you want.
+Set `PYTHON_COMMAND` (for example `PYTHON_COMMAND=python3.14 ./scripts/setup-local.sh`) if `python3` is not the interpreter you want.
 
 The setup creates an isolated `.venv-local` Python environment and initializes the folders and database.
 
