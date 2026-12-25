@@ -19,39 +19,55 @@ local_data/
 
 A lightweight Python process recursively reconciles `accounts` with DuckDB every 10 seconds. The first folder below `accounts` becomes the stable account ID: for example, `accounts/Amex Platinum/statement.pdf` produces `account_id = amex_platinum`. Imported files stay in their account folder. Adding or changing a file updates its transactions, and deleting it removes its transactions. Unsupported or ambiguous files also remain in `accounts` and appear as `Needs Review` on the dashboard. A Streamlit dashboard is available only on your computer at `http://127.0.0.1:8501`.
 
-For the optional native Android app, `start-local.ps1` also runs a local JSON API on port `8502`. The phone saves new transactions and statement uploads while offline, then sends them to the desktop when reachable; the API queues them as files in `local_data\manual_entries` or `local_data\accounts\<account>`, and the same watcher imports them. See [MOBILE_APP.md](MOBILE_APP.md) for setup, sync details, and APK build/install instructions.
+For the optional native Android app, the start script also runs a local JSON API on port `8502`. The phone saves new transactions and statement uploads while offline, then sends them to the desktop when reachable; the API queues them as files in `local_data/manual_entries` or `local_data/accounts/<account>`, and the same watcher imports them. See [MOBILE_APP.md](MOBILE_APP.md) for setup, sync details, and APK build/install instructions.
 
 Existing files in the legacy `Processed` and `Needs Review` folders are restored to `accounts` automatically the next time the watcher starts. A legacy `Inbox` folder is renamed (or merged) into `accounts` automatically.
 
 ## Install
 
-From PowerShell in the repository:
+Requires Python 3.11 or newer. From the repository root:
+
+Windows (PowerShell):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\setup-local.ps1
 ```
 
+Linux/macOS (bash):
+
+```bash
+./scripts/setup-local.sh
+```
+
+Set `PYTHON_COMMAND` (for example `PYTHON_COMMAND=python3.12 ./scripts/setup-local.sh`) if `python3` is not the interpreter you want.
+
 The setup creates an isolated `.venv-local` Python environment and initializes the folders and database.
 
 ## Start and stop
 
+Windows (PowerShell):
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\start-local.ps1
-```
-
-This starts the folder watcher in the background, opens the dashboard, and starts the local JSON API for the Android app on port `8502` (default bind `0.0.0.0`; override with `FINANCE_API_HOST`/`FINANCE_API_PORT`). Stop all three managed processes with:
-
-```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\stop-local.ps1
 ```
 
-The API PIN is generated in `local_data\mobile_access.json` on first start unless `FINANCE_APP_PIN` or `--pin` is supplied. See [MOBILE_APP.md](MOBILE_APP.md) for connecting the phone and building the APK.
+Linux/macOS (bash):
+
+```bash
+./scripts/start-local.sh            # add --no-browser to skip opening the dashboard
+./scripts/stop-local.sh
+```
+
+Each start command launches the folder watcher in the background, opens the dashboard, and starts the local JSON API for the Android app on port `8502` (default bind `0.0.0.0`; override with `FINANCE_API_HOST`/`FINANCE_API_PORT`). The stop command stops all three managed processes. On Linux/macOS the services log to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log`.
+
+The API PIN is generated in `local_data/mobile_access.json` on first start unless `FINANCE_APP_PIN` or `--pin` is supplied. See [MOBILE_APP.md](MOBILE_APP.md) for connecting the phone and building the APK.
 
 ## Daily use
 
 1. Download a bank statement as CSV when possible, or as a text-based PDF.
-2. Create one folder under `local_data\accounts` for each account, if it does not already exist.
-3. Drag the file into its account folder, such as `local_data\accounts\amex_credit_card`.
+2. Create one folder under `local_data/accounts` for each account, if it does not already exist.
+3. Drag the file into its account folder, such as `local_data/accounts/amex_credit_card`.
 4. Wait about 10 seconds.
 5. Check the dashboard's Imports tab. Keep the file in its account folder while you want its transactions included.
 
@@ -65,14 +81,18 @@ The default currency is `AUD`. A CSV `Currency` column overrides it. To use anot
 
 ```powershell
 .\.venv-local\Scripts\python.exe -m scripts.local_ingestion `
-  --currency "AUD"
+  --currency "USD"
+```
+
+```bash
+./.venv-local/bin/python -m scripts.local_ingestion --currency "USD"
 ```
 
 ## Automatic categories
 
 Transactions without a category supplied by the source file are categorized from their descriptions. Matching is case-insensitive, and the first matching rule wins. Starter rules cover common groceries, dining, transport, insurance, healthcare, utilities, entertainment, shopping, housing, travel, salary, and fee descriptions. Transfers and unmatched income also receive dedicated fallback categories; unmatched expenses remain `uncategorized`.
 
-The editable rules are stored in `local_data\category_rules.json`. Each rule has a name, a `category_id`, and one or more description keywords. The watcher reloads this file every cycle, so saving a rule change automatically recategorizes existing transactions and refreshes Google Sheets. A category explicitly supplied in a CSV always takes precedence over an inferred category. Statement files are not modified or reparsed when category rules change.
+The editable rules are stored in `local_data/category_rules.json`. Each rule has a name, a `category_id`, and one or more description keywords. The watcher reloads this file every cycle, so saving a rule change automatically recategorizes existing transactions and refreshes Google Sheets. A category explicitly supplied in a CSV always takes precedence over an inferred category. Statement files are not modified or reparsed when category rules change.
 
 ## Backups and privacy
 
@@ -82,10 +102,14 @@ DuckDB is a dedicated embedded analytical database. If the tracker later outgrow
 
 ## Optional Google Sheets reporting export
 
-The local tracker can publish only its curated reporting tables to a private Google Sheet for use in Looker Studio. Save a Google Desktop OAuth client JSON under `local_data\credentials`, then run:
+The local tracker can publish only its curated reporting tables to a private Google Sheet for use in Looker Studio. Save a Google Desktop OAuth client JSON under `local_data/credentials`, then run:
 
 ```powershell
 .\.venv-local\Scripts\python.exe -m scripts.sheets_export --setup
+```
+
+```bash
+./.venv-local/bin/python -m scripts.sheets_export --setup
 ```
 
 The first run asks for Google authorization, creates `Personal Finance Dashboard Data`, and exports the current DuckDB snapshot. Later additions, changes, and deletions trigger another export automatically while the watcher is running. PDFs and raw parser payloads remain local.

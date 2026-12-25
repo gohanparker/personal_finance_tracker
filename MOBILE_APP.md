@@ -13,22 +13,27 @@ The Personal Finance Android app is a self-contained native Kotlin/Jetpack Compo
 
 ## Desktop API and watcher
 
-`scripts/start-local.ps1` now starts three background processes and records their PIDs in `local_data\local-processes.json`:
+`scripts/start-local.ps1` (Windows) and `scripts/start-local.sh` (Linux/macOS) start three background processes and record their PIDs in `local_data/local-processes.json`:
 
 | Process | Command | Purpose |
 | --- | --- | --- |
-| Watcher | `python -m scripts.local_ingestion --interval 10` | Imports files in `local_data\accounts` and queued phone entries in `local_data\manual_entries` into DuckDB every 10 seconds |
+| Watcher | `python -m scripts.local_ingestion --interval 10` | Imports files in `local_data/accounts` and queued phone entries in `local_data/manual_entries` into DuckDB every 10 seconds |
 | Dashboard | `streamlit run scripts/local_dashboard.py ...` | The local dashboard at `http://127.0.0.1:8501` |
 | Phone API | `python -m scripts.mobile_api ...` | JSON-only API for the Android app on port `8502` |
 
-Requirements were added to `requirements-local.txt` (`Flask==3.1.1`); rerun `scripts\setup-local.ps1` or install the requirements into `.venv-local` if you set the environment up before this feature existed.
+The API requires Flask (pinned in `requirements-local.txt`); rerun the setup script or install the requirements into `.venv-local` if you set the environment up before this feature existed.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\start-local.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\stop-local.ps1
 ```
 
-By default the API listens on `0.0.0.0:8502` so the phone can reach it over Tailscale or home Wi-Fi. Override with `FINANCE_API_HOST` and `FINANCE_API_PORT` if needed. `stop-local.ps1` stops the watcher, dashboard, and API process trees (and any stray copies of those services) after matching their command lines to the finance modules, so unrelated Python processes are never killed.
+```bash
+./scripts/start-local.sh            # add --no-browser to skip opening the dashboard
+./scripts/stop-local.sh
+```
+
+By default the API listens on `0.0.0.0:8502` so the phone can reach it over Tailscale or home Wi-Fi. Override with `FINANCE_API_HOST` and `FINANCE_API_PORT` if needed. The stop script stops the watcher, dashboard, and API processes (and any stray copies of those services) after matching their command lines to the finance modules, so unrelated Python processes are never killed. On Linux/macOS the three services log to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log`.
 
 ### App PIN
 
@@ -36,18 +41,27 @@ The API requires a PIN to issue a session token. Resolution order:
 
 1. `--pin 1234` passed to `scripts.mobile_api` (4 to 12 digits).
 2. The `FINANCE_APP_PIN` environment variable.
-3. An auto-generated 6-digit PIN stored in `local_data\mobile_access.json` (created on first start, mode `0600`, reused afterwards).
+3. An auto-generated 6-digit PIN stored in `local_data/mobile_access.json` (created on first start, mode `0600`, reused afterwards).
 
-The startup log prints the PIN source and the PIN file location. The PIN file is inside the git-ignored `local_data` folder; keep it private. `mobile_access.json` is only for the app API, not your bank credentials. Active app sessions are saved hashed in `local_data\mobile_sessions.json` so they survive desktop restarts.
+The startup log prints the PIN source and the PIN file location (on Linux/macOS that is `local_data/logs/api.log`). The PIN file is inside the git-ignored `local_data` folder; keep it private. `mobile_access.json` is only for the app API, not your bank credentials. Active app sessions are saved hashed in `local_data/mobile_sessions.json` so they survive desktop restarts.
 
 ### Manual start (optional)
+
+Windows (PowerShell):
 
 ```powershell
 $env:FINANCE_DATA_DIR = (Resolve-Path .\local_data).Path
 .\.venv-local\Scripts\python.exe -m scripts.mobile_api --data-dir .\local_data --host 0.0.0.0 --port 8502
 ```
 
-Start the watcher separately with `.\.venv-local\Scripts\python.exe -m scripts.local_ingestion --interval 10` if you are not using `start-local.ps1`.
+Linux/macOS (bash):
+
+```bash
+export FINANCE_DATA_DIR="$PWD/local_data"
+./.venv-local/bin/python -m scripts.mobile_api --data-dir ./local_data --host 0.0.0.0 --port 8502
+```
+
+Start the watcher separately with `python -m scripts.local_ingestion --interval 10` (from `.venv-local`) if you are not using the start script.
 
 ## Connect the phone
 
@@ -56,9 +70,9 @@ The phone and laptop must be able to reach each other. Tailscale is recommended 
 ### Option A: Tailscale (recommended)
 
 1. Install Tailscale on the laptop and on the Android phone and sign both into the same tailnet.
-2. Start the local stack (`start-local.ps1`). The script prints detected non-loopback IPv4 addresses such as `http://100.x.y.z:8502`.
+2. Start the local stack (`start-local.ps1` on Windows, `start-local.sh` on Linux/macOS). The script prints detected non-loopback IPv4 addresses such as `http://100.x.y.z:8502`.
 3. On the laptop, `tailscale ip -4` shows the Tailscale address if you need it.
-4. Allow the API through Windows Firewall when prompted (private networks / Tailscale interface only). The API port is TCP `8502`.
+4. Allow the API through the firewall: on Windows, allow it when prompted (private networks / Tailscale interface only); on Linux/macOS, allow TCP `8502` if a firewall such as ufw, firewalld, or pf is enabled.
 5. In the app, enter `http://100.x.y.z:8502` as the server address and the app PIN.
 
 The app allows cleartext HTTP because the Tailscale tunnel already encrypts transport and the API never leaves your devices. Do not port-forward the API to the public internet.
@@ -67,7 +81,7 @@ Alternative: keep the API bound to loopback with `$env:FINANCE_API_HOST = '127.0
 
 ### Option B: Home Wi-Fi
 
-Use the laptop's Wi-Fi IPv4 address with port `8502`, for example `http://192.168.1.20:8502`, and allow Python through Windows Firewall on private networks. Only do this on a network you trust.
+Use the laptop's Wi-Fi IPv4 address with port `8502`, for example `http://192.168.1.20:8502`, and allow Python through the firewall on private networks (Windows Firewall on Windows). Only do this on a network you trust.
 
 Check that the API is up from another device with `http://<laptop-ip>:8502/api/ping` (or from the laptop with `http://127.0.0.1:8502/api/ping`).
 
@@ -133,7 +147,7 @@ Phone (Room DB)                         Laptop (local_data)
   transactions/imports  <--GET /api/sync-------------  snapshot from DuckDB
 ```
 
-1. Each sync first pushes queued transactions (`POST /api/transactions`, JSON). The app sends the pending row's UUID as `transaction_id`; the API validates it (or generates one when omitted), writes an atomic JSON entry to `local_data\manual_entries\<uuid>.json`, and returns `202`. Re-sending the same ID replaces that entry, and the watcher upserts the row idempotently.
+1. Each sync first pushes queued transactions (`POST /api/transactions`, JSON). The app sends the pending row's UUID as `transaction_id`; the API validates it (or generates one when omitted), writes an atomic JSON entry to `local_data/manual_entries/<uuid>.json`, and returns `202`. Re-sending the same ID replaces that entry, and the watcher upserts the row idempotently.
 2. It then pushes queued uploads (`POST /api/upload`, multipart) to a temporary folder outside `accounts`, validates extension/account/size, and atomically moves the file into `accounts\<account>\` with collision-safe naming (`statement_1.csv`). The watcher's existing SHA-256 dedupe handles identical contents.
 3. The watcher drains `manual_entries`: valid entries are upserted into DuckDB as `source_system = 'mobile_manual'` with idempotent `transaction_id` replacement (delete + insert), then the file is removed. Invalid entries are quarantined as `*.json.invalid` (or `*.json.<n>.invalid`) and counted in the run summary. Category rules run after the drain, so blank categories are filled by the desktop rules and recategorized if rules change later.
 4. Finally the app calls `GET /api/sync`, which builds a full snapshot from `v_transactions` and `inbox_files` (scoped to the household), replaces its local snapshot tables, deletes pending items whose IDs are now in the snapshot (the phone-sent UUID and the snapshot transaction match), and updates the last-sync time.
@@ -153,7 +167,7 @@ All responses are JSON. Protected endpoints require `Authorization: Bearer <toke
 | `POST /api/transactions` | yes | `{"transaction_id":"<uuid>"?,"date":"YYYY-MM-DD","description","amount","type":"expense"\|"income","account","currency","category"?, "counterparty"?}` | `202 {"status":"queued","transaction_id","account_id","amount","currency","message"}` (`invalid_transaction_id` for a malformed ID) |
 | `POST /api/upload` | yes | multipart form fields `account`, `file` (`.csv` or `.pdf`) | `201 {"status":"queued","account_id","file_name","size_bytes","message"}`; `413 file_too_large` above 25 MB by default |
 
-Validation errors return `400` with `{"error":"code","message":"..."}`. Session tokens last 30 days by default and are saved as SHA-256 hashes in `local_data\mobile_sessions.json`, so restarting the API keeps the tablet signed in. Logging out, changing the PIN, or deleting that file invalidates saved sessions. Failed logins are rate-limited per client address (8 failures per 5 minutes by default). API responses send `Cache-Control: no-store` and basic security headers.
+Validation errors return `400` with `{"error":"code","message":"..."}`. Session tokens last 30 days by default and are saved as SHA-256 hashes in `local_data/mobile_sessions.json`, so restarting the API keeps the tablet signed in. Logging out, changing the PIN, or deleting that file invalidates saved sessions. Failed logins are rate-limited per client address (8 failures per 5 minutes by default). API responses send `Cache-Control: no-store` and basic security headers.
 
 Example from PowerShell:
 
@@ -168,8 +182,8 @@ Invoke-RestMethod -Uri http://127.0.0.1:8502/api/sync -Headers $headers
 
 - Data stays on the phone and the laptop. There is no cloud dependency, analytics, or third-party service.
 - The app's manifest sets `allowBackup="false"` and allows cleartext traffic so it can talk to the local/Tailscale API. Use Tailscale or a trusted home network; never expose port `8502` to the internet.
-- The PIN is never stored on the phone. The session token is stored in app-private DataStore. The API stores only SHA-256 hashes of active tokens with their expiry in `local_data\mobile_sessions.json` (mode `0600`); signing out, changing the PIN, or disconnecting clears sessions.
-- Statement files picked on the phone are copied into app-private storage (`filesDir/pending_uploads`) and deleted after the desktop accepts them (or when you discard/erase). The desktop copy lives in `local_data\accounts` and is covered by your normal `local_data` backups.
+- The PIN is never stored on the phone. The session token is stored in app-private DataStore. The API stores only SHA-256 hashes of active tokens with their expiry in `local_data/mobile_sessions.json` (mode `0600`); signing out, changing the PIN, or disconnecting clears sessions.
+- Statement files picked on the phone are copied into app-private storage (`filesDir/pending_uploads`) and deleted after the desktop accepts them (or when you discard/erase). The desktop copy lives in `local_data/accounts` and is covered by your normal `local_data` backups.
 - Anyone with access to the laptop's `local_data` folder can read the PIN file and data; protect the laptop account and back up `local_data` appropriately.
 
 ## Testing the desktop side
@@ -178,18 +192,22 @@ Invoke-RestMethod -Uri http://127.0.0.1:8502/api/sync -Headers $headers
 .\.venv-local\Scripts\python.exe -m unittest scripts.test_local_ingestion scripts.test_mobile_api -v
 ```
 
+```bash
+./.venv-local/bin/python -m unittest scripts.test_local_ingestion scripts.test_mobile_api -v
+```
+
 `scripts/test_mobile_api.py` covers login/rate limiting/PIN file handling, auth enforcement, snapshot construction (including household filtering), transaction validation and watcher import, upload safety (path traversal names, collision-safe naming, size limits, cleanup), and error responses. `scripts/test_local_ingestion.py` includes manual-entry drain, upsert, quarantine, and rule recategorization tests.
 
 ## Troubleshooting
 
 | Symptom | Check |
 | --- | --- |
-| App says it can't reach the desktop app | Laptop is awake, `start-local.ps1` is running, both devices are on Tailscale or the same Wi-Fi, Windows Firewall allows Python on that network, and the URL includes `http://` and `:8502`. Test `/api/ping` from the phone browser. |
-| "Incorrect PIN" | Use the PIN printed in the API log or in `local_data\mobile_access.json` (unless `FINANCE_APP_PIN`/`--pin` overrides it). Wait 5 minutes if you hit the rate limit. |
-| Sign-in keeps asking for PIN after API restart | Sessions are saved in `local_data\mobile_sessions.json` and survive restarts. If that file was deleted, the PIN changed, or 30 days passed, sign in again with the PIN. |
+| App says it can't reach the desktop app | Laptop is awake, the start script (`start-local.ps1` / `start-local.sh`) is running, both devices are on Tailscale or the same Wi-Fi, the firewall allows Python on that network, and the URL includes `http://` and `:8502`. Test `/api/ping` from the phone browser. |
+| "Incorrect PIN" | Use the PIN printed in the API log or in `local_data/mobile_access.json` (unless `FINANCE_APP_PIN`/`--pin` overrides it). Wait 5 minutes if you hit the rate limit. |
+| Sign-in keeps asking for PIN after API restart | Sessions are saved in `local_data/mobile_sessions.json` and survive restarts. If that file was deleted, the PIN changed, or 30 days passed, sign in again with the PIN. |
 | Entry stays "Waiting to sync" | Desktop unreachable or watcher not running: check the Dashboard sync card error and ensure the watcher process is alive. Queued items are retried on the next sync. |
 | Entry shows "Failed" | The desktop API rejected it (for example an invalid amount or unsupported file). Read the reason shown under the item, discard it, and re-add with corrected details. |
 | Upload shows "Waiting to upload" after being accepted | The API accepted the file and it is waiting in the desktop `accounts` folder for the watcher; follow-up syncs will show the import in "Recent desktop imports". |
 | Upload failed with "Only CSV and PDF statements are supported" | The file name must end in `.csv` or `.pdf`; re-pick the correct file. Files over 25 MB are rejected. |
 | Session expired banner | The token lifetime elapsed (30 days), the PIN changed, or the token was revoked; enter the PIN. Local data remains available until you sign back in. |
-| Watcher stopped importing | Run `stop-local.ps1` then `start-local.ps1` and check the API log. Invalid manual entries are quarantined next to the queue as `*.json.invalid`. |
+| Watcher stopped importing | Run the stop script (`stop-local.ps1` / `stop-local.sh`) then the start script, and check the API log (on Linux/macOS `local_data/logs/api.log`). Invalid manual entries are quarantined next to the queue as `*.json.invalid`. |
