@@ -2,41 +2,36 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $processFile = Join-Path $repoRoot 'local_data\local-processes.json'
 
-if (-not (Test-Path -LiteralPath $processFile)) {
-  Write-Host 'No locally managed finance processes were recorded.'
-  exit 0
-}
-
-$managed = Get-Content -Raw -LiteralPath $processFile | ConvertFrom-Json
 $targets = @(
-  @{ Name = 'Watcher'; Pid = $managed.watcher_pid; Pattern = 'local_ingestion' },
-  @{ Name = 'Dashboard'; Pid = $managed.dashboard_pid; Pattern = 'local_dashboard' },
-  @{ Name = 'Phone API'; Pid = $managed.api_pid; Pattern = 'mobile_api' }
+  @{ Name = 'Watcher'; Pattern = '-m\s+scripts\.local_ingestion\b' },
+  @{ Name = 'Dashboard'; Pattern = '-m\s+streamlit\s+run\s+scripts[/\\]local_dashboard\.py\b' },
+  @{ Name = 'Phone API'; Pattern = '-m\s+scripts\.mobile_api\b' }
 )
 
+$pythonProcesses = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'python*' })
+$stopped = 0
+
 foreach ($target in $targets) {
-  $processId = $target.Pid
-  if (-not $processId) { continue }
+  $candidates = @($pythonProcesses | Where-Object {
+    $_.CommandLine -and [regex]::IsMatch([string]$_.CommandLine, $target.Pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+  } | Sort-Object @{ Expression = { if ([string]$_.CommandLine -like '*.venv-local*') { 0 } else { 1 } } }, ProcessId)
 
-  $process = $null
-  try {
-    $process = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction Stop
-  } catch {
-    $process = $null
-  }
-
-  if (-not $process) {
-    Write-Host "Skipped $($target.Name) (PID $processId): process not found."
-    continue
-  }
-
-  $commandLine = [string]$process.CommandLine
-  if ($commandLine -and $commandLine.IndexOf($target.Pattern, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-    Stop-Process -Id $processId -ErrorAction SilentlyContinue
-    Write-Host "Stopped $($target.Name) (PID $processId)."
-  } else {
-    Write-Host "Skipped $($target.Name) (PID $processId): PID no longer matches the finance $($target.Name.ToLower())."
+  foreach ($candidate in $candidates) {
+    $alive = Get-CimInstance Win32_Process -Filter "ProcessId = $($candidate.ProcessId)" -ErrorAction SilentlyContinue
+    # A venv launcher stopped with its tree takes its Python child down first; skip children that are already gone.
+    if (-not $alive -or -not $alive.CommandLine -or -not [regex]::IsMatch([string]$alive.CommandLine, $target.Pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+      continue
+    }
+    & taskkill.exe /PID $candidate.ProcessId /T /F 2>$null | Out-Null
+    Write-Host "Stopped $($target.Name) (PID $($candidate.ProcessId))."
+    $stopped++
   }
 }
 
-Remove-Item -LiteralPath $processFile -Force
+if (Test-Path -LiteralPath $processFile) {
+  Remove-Item -LiteralPath $processFile -Force
+}
+
+if ($stopped -eq 0) {
+  Write-Host 'No running finance processes were found.'
+}
