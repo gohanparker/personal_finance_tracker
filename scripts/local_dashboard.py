@@ -79,7 +79,7 @@ with st.sidebar:
         )
     else:
         selected_dates = ()
-    if st.button("Refresh now", use_container_width=True):
+    if st.button("Refresh now", width="stretch"):
         st.cache_data.clear()
         st.rerun()
 
@@ -127,7 +127,7 @@ with overview_tab:
         st.bar_chart(categories)
 
 with transactions_tab:
-    st.dataframe(filtered, use_container_width=True, hide_index=True)
+    st.dataframe(filtered, width="stretch", hide_index=True)
 
 with imports_tab:
     processed_count = int((imports["status"] == "processed").sum()) if not imports.empty else 0
@@ -137,5 +137,5 @@ with imports_tab:
     col1.metric("Processed files", processed_count)
     col2.metric("Needs review", review_count)
     col3.metric("Duplicates skipped", duplicate_count)
-    st.dataframe(imports, use_container_width=True, hide_index=True)
+    st.dataframe(imports, width="stretch", hide_index=True)
 
