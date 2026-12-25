@@ -13,7 +13,7 @@ class SheetsExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             settings = LocalSettings(data_dir=Path(temp_dir) / "finance")
             pipeline = LocalIngestionPipeline(settings)
-            account_dir = settings.inbox_dir / "everyday"
+            account_dir = settings.accounts_dir / "everyday"
             account_dir.mkdir(parents=True, exist_ok=True)
             (account_dir / "statement.csv").write_text(
                 "Date,Description,Amount,Currency\n"

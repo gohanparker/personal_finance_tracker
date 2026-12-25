@@ -41,7 +41,7 @@ class MobileApiTestCase(unittest.TestCase):
         return {"Authorization": f"Bearer {token}"}
 
     def seed_statement(self):
-        statement = self.settings.inbox_dir / "everyday" / "statement.csv"
+        statement = self.settings.accounts_dir / "everyday" / "statement.csv"
         statement.parent.mkdir(parents=True, exist_ok=True)
         statement.write_text(VALID_CSV, encoding="utf-8")
         self.pipeline.run_once()
@@ -220,7 +220,7 @@ class MobileApiPinTests(unittest.TestCase):
 class MobileApiSyncTests(MobileApiTestCase):
     def test_sync_without_database_returns_empty_snapshot(self):
         self.settings.database_path.unlink()
-        (self.settings.inbox_dir / "Savings Account").mkdir(parents=True, exist_ok=True)
+        (self.settings.accounts_dir / "Savings Account").mkdir(parents=True, exist_ok=True)
 
         response = self.client.get("/api/sync", headers=self.auth_headers())
 
@@ -233,6 +233,23 @@ class MobileApiSyncTests(MobileApiTestCase):
         self.assertEqual(["AUD"], payload["currencies"])
         self.assertEqual("AUD", payload["default_currency"])
         self.assertEqual("home", payload["household_id"])
+
+    def test_create_app_migrates_legacy_inbox_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data_dir = Path(temp) / "finance"
+            legacy_statement = data_dir / "Inbox" / "everyday" / "statement.csv"
+            legacy_statement.parent.mkdir(parents=True)
+            legacy_statement.write_text(VALID_CSV, encoding="utf-8")
+
+            app = create_app(data_dir, pin="2468")
+            client = app.test_client()
+            login = client.post("/api/login", json={"pin": "2468"})
+            headers = {"Authorization": f"Bearer {login.get_json()['token']}"}
+            payload = client.get("/api/sync", headers=headers).get_json()
+
+            self.assertFalse((data_dir / "Inbox").exists())
+            self.assertTrue((data_dir / "accounts" / "everyday" / "statement.csv").exists())
+            self.assertIn("everyday", payload["accounts"])
 
     def test_sync_returns_transactions_imports_and_filters(self):
         self.seed_statement()
@@ -466,7 +483,7 @@ class MobileApiTransactionTests(MobileApiTestCase):
 
 
 class MobileApiUploadTests(MobileApiTestCase):
-    def test_upload_saves_to_account_inbox_and_watcher_imports_it(self):
+    def test_upload_saves_to_accounts_folder_and_watcher_imports_it(self):
         headers = self.auth_headers()
         csv_bytes = (
             "Date,Description,Amount,Currency\n"
@@ -484,7 +501,7 @@ class MobileApiUploadTests(MobileApiTestCase):
         self.assertEqual("amex_platinum", body["account_id"])
         self.assertEqual("amex_platinum/My_Statement.csv", body["file_name"])
         self.assertEqual(len(csv_bytes), body["size_bytes"])
-        destination = self.settings.inbox_dir / "amex_platinum" / "My_Statement.csv"
+        destination = self.settings.accounts_dir / "amex_platinum" / "My_Statement.csv"
         self.assertTrue(destination.exists())
         self.assertEqual(csv_bytes, destination.read_bytes())
         self.assertEqual([], list((self.data_dir / ".upload_tmp").iterdir()))
@@ -509,8 +526,8 @@ class MobileApiUploadTests(MobileApiTestCase):
         self.assertEqual(201, second.status_code)
         self.assertEqual("everyday/statement.csv", first.get_json()["file_name"])
         self.assertEqual("everyday/statement_1.csv", second.get_json()["file_name"])
-        self.assertEqual(b"first", (self.settings.inbox_dir / "everyday" / "statement.csv").read_bytes())
-        self.assertEqual(b"second", (self.settings.inbox_dir / "everyday" / "statement_1.csv").read_bytes())
+        self.assertEqual(b"first", (self.settings.accounts_dir / "everyday" / "statement.csv").read_bytes())
+        self.assertEqual(b"second", (self.settings.accounts_dir / "everyday" / "statement_1.csv").read_bytes())
 
     def test_upload_validation_errors(self):
         headers = self.auth_headers()
@@ -534,7 +551,7 @@ class MobileApiUploadTests(MobileApiTestCase):
         self.assertEqual(400, empty.status_code)
         self.assertEqual("file_empty", empty.get_json()["error"])
 
-        self.assertEqual([], list((self.settings.inbox_dir / "everyday").glob("*")) if (self.settings.inbox_dir / "everyday").exists() else [])
+        self.assertEqual([], list((self.settings.accounts_dir / "everyday").glob("*")) if (self.settings.accounts_dir / "everyday").exists() else [])
 
     def test_upload_size_limit_and_cleanup(self):
         headers = self.auth_headers()
@@ -545,7 +562,7 @@ class MobileApiUploadTests(MobileApiTestCase):
         self.assertEqual(413, response.status_code)
         self.assertEqual("file_too_large", response.get_json()["error"])
         self.assertEqual([], list((self.data_dir / ".upload_tmp").iterdir()))
-        target_dir = self.settings.inbox_dir / "everyday"
+        target_dir = self.settings.accounts_dir / "everyday"
         self.assertFalse(target_dir.exists() and any(target_dir.iterdir()))
 
         way_too_large = b"x" * (5 * 1024 * 1024)
@@ -557,7 +574,7 @@ class MobileApiUploadTests(MobileApiTestCase):
     def test_upload_requires_auth(self):
         response = self.upload({}, content=b"data")
         self.assertEqual(401, response.status_code)
-        self.assertFalse((self.settings.inbox_dir / "everyday").exists())
+        self.assertFalse((self.settings.accounts_dir / "everyday").exists())
 
 
 if __name__ == "__main__":

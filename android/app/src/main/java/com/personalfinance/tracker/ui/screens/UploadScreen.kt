@@ -122,7 +122,7 @@ fun UploadScreen(
         FinanceCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "Send a CSV or PDF statement from this phone to your desktop Inbox. The desktop watcher imports it automatically, usually within about 10 seconds.",
+                    text = "Send a CSV or PDF statement from this phone to your desktop accounts folder. The desktop watcher imports it automatically, usually within about 10 seconds.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

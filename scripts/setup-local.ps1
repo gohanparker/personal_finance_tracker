@@ -31,6 +31,6 @@ try {
 
 Write-Host ''
 Write-Host 'Local setup complete.'
-Write-Host "Drop CSV and PDF files into: $(Join-Path $repoRoot 'local_data\Inbox')"
+Write-Host "Drop CSV and PDF files into: $(Join-Path $repoRoot 'local_data\accounts')"
 Write-Host 'Start the watcher and dashboard with: .\scripts\start-local.ps1'
 

@@ -17,7 +17,7 @@ st.set_page_config(page_title="Personal Finance", page_icon="💰", layout="wide
 st.title("Personal Finance")
 
 if not DATABASE_PATH.exists():
-    st.info(f"No database exists yet. Run setup and drop a CSV or PDF into: {DATA_DIR / 'Inbox'}")
+    st.info(f"No database exists yet. Run setup and drop a CSV or PDF into: {DATA_DIR / 'accounts'}")
     st.stop()
 
 
@@ -106,7 +106,7 @@ with overview_tab:
     col4.metric("Transactions", f"{len(filtered):,}")
 
     if filtered.empty:
-        st.info(f"Drop a bank CSV or PDF into {DATA_DIR / 'Inbox'} to populate the dashboard.")
+        st.info(f"Drop a bank CSV or PDF into {DATA_DIR / 'accounts'} to populate the dashboard.")
     else:
         chart_data = filtered.copy()
         chart_data["month"] = pd.to_datetime(chart_data["transaction_date"]).dt.to_period("M").dt.to_timestamp()

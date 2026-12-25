@@ -23,6 +23,8 @@ from typing import Any, Callable
 import duckdb
 from flask import Flask, Response, g, jsonify, request
 
+from scripts.local_ingestion import ACCOUNTS_DIR_NAME, ensure_accounts_directory
+
 
 logger = logging.getLogger("finance-mobile-api")
 
@@ -349,7 +351,7 @@ def _move_with_retry(source: Path, destination: Path) -> None:
         except PermissionError as exc:
             last_error = exc
             time.sleep(0.1 * (attempt + 1))
-    raise last_error or PermissionError("Could not move the uploaded file into the Inbox")
+    raise last_error or PermissionError("Could not move the uploaded file into the accounts folder")
 
 
 # ---------------------------------------------------------------------------
@@ -357,11 +359,11 @@ def _move_with_retry(source: Path, destination: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _inbox_accounts(inbox_dir: Path) -> list[str]:
-    if not inbox_dir.is_dir():
+def _account_folders(accounts_dir: Path) -> list[str]:
+    if not accounts_dir.is_dir():
         return []
     accounts: set[str] = set()
-    for entry in inbox_dir.iterdir():
+    for entry in accounts_dir.iterdir():
         if entry.is_dir() and not entry.name.startswith("."):
             slug = slugify(entry.name)
             if slug:
@@ -380,7 +382,7 @@ def _json_safe(value: Any) -> Any:
 
 
 def _build_snapshot(data_dir: Path, household_id: str, default_currency: str) -> dict[str, Any]:
-    inbox_accounts = _inbox_accounts(data_dir / "Inbox")
+    account_folders = _account_folders(data_dir / ACCOUNTS_DIR_NAME)
     database_path = data_dir / "finance.duckdb"
     snapshot: dict[str, Any] = {
         "api_version": API_VERSION,
@@ -388,7 +390,7 @@ def _build_snapshot(data_dir: Path, household_id: str, default_currency: str) ->
         "household_id": household_id,
         "default_currency": default_currency,
         "initialized": False,
-        "accounts": inbox_accounts,
+        "accounts": account_folders,
         "currencies": [default_currency],
         "transactions": [],
         "imports": [],
@@ -447,7 +449,7 @@ def _build_snapshot(data_dir: Path, household_id: str, default_currency: str) ->
         "category_id", "transaction_type", "amount", "signed_amount", "currency", "status",
         "source_system", "loaded_at",
     )
-    accounts = sorted(set(inbox_accounts) | {row[0] for row in account_rows})
+    accounts = sorted(set(account_folders) | {row[0] for row in account_rows})
     currencies = [row[0] for row in currency_rows] or [default_currency]
     if default_currency not in currencies:
         currencies = sorted(set(currencies) | {default_currency})
@@ -505,10 +507,10 @@ def create_app(
     else:
         effective_pin = resolve_pin(data_dir, env_pin=env_pin)
 
-    inbox_dir = data_dir / "Inbox"
+    accounts_dir = ensure_accounts_directory(data_dir)
     manual_entries_dir = data_dir / "manual_entries"
     upload_tmp_dir = data_dir / ".upload_tmp"
-    for directory in (data_dir, inbox_dir, manual_entries_dir, upload_tmp_dir):
+    for directory in (data_dir, accounts_dir, manual_entries_dir, upload_tmp_dir):
         directory.mkdir(parents=True, exist_ok=True)
     for stale in upload_tmp_dir.glob("upload-*"):
         try:
@@ -725,7 +727,7 @@ def create_app(
             if size == 0:
                 raise ValidationError("file_empty", "The uploaded file is empty.", 400)
 
-            destination_dir = inbox_dir / account_id
+            destination_dir = accounts_dir / account_id
             destination_dir.mkdir(parents=True, exist_ok=True)
             with upload_lock:
                 destination = _unique_destination(destination_dir, safe_name)
@@ -736,7 +738,7 @@ def create_app(
         except OSError:
             logger.exception("Could not store uploaded statement")
             return _json_error(
-                "storage_error", "Could not save the statement into the Inbox. Try again.", 500
+                "storage_error", "Could not save the statement into the accounts folder. Try again.", 500
             )
         finally:
             if tmp_path is not None:
@@ -753,7 +755,7 @@ def create_app(
                     "account_id": account_id,
                     "file_name": relative_name,
                     "size_bytes": size,
-                    "message": f"Saved {relative_name} to the Inbox. The watcher will import it within about 10 seconds.",
+                    "message": f"Saved {relative_name} to the accounts folder. The watcher will import it within about 10 seconds.",
                 }
             ),
             201,

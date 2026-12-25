@@ -28,6 +28,37 @@ from scripts.transaction_categories import (
 
 logger = logging.getLogger("finance-local-ingestion")
 
+ACCOUNTS_DIR_NAME = "accounts"
+LEGACY_INBOX_DIR_NAME = "Inbox"
+
+
+def ensure_accounts_directory(data_dir: Path) -> Path:
+    """Return the statements folder, migrating a legacy Inbox folder if present."""
+    accounts_dir = data_dir / ACCOUNTS_DIR_NAME
+    legacy_dir = data_dir / LEGACY_INBOX_DIR_NAME
+    if legacy_dir.is_dir():
+        if not accounts_dir.exists():
+            legacy_dir.rename(accounts_dir)
+            logger.info("Renamed legacy Inbox folder to %s", accounts_dir)
+        else:
+            _merge_directory(legacy_dir, accounts_dir)
+            logger.info("Merged legacy Inbox folder into %s", accounts_dir)
+    accounts_dir.mkdir(parents=True, exist_ok=True)
+    return accounts_dir
+
+
+def _merge_directory(source_dir: Path, destination_dir: Path) -> None:
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    for entry in list(source_dir.iterdir()):
+        if entry.is_dir():
+            _merge_directory(entry, destination_dir / entry.name)
+        elif entry.is_file():
+            _safe_move(entry, destination_dir)
+    try:
+        source_dir.rmdir()
+    except OSError:
+        pass
+
 
 @dataclass(frozen=True)
 class LocalSettings:
@@ -37,8 +68,8 @@ class LocalSettings:
     max_file_size_mb: int = 25
 
     @property
-    def inbox_dir(self) -> Path:
-        return self.data_dir / "Inbox"
+    def accounts_dir(self) -> Path:
+        return self.data_dir / ACCOUNTS_DIR_NAME
 
     @property
     def processed_dir(self) -> Path:
@@ -61,9 +92,9 @@ class LocalSettings:
         return self.data_dir / "manual_entries"
 
     def ensure_directories(self) -> None:
+        ensure_accounts_directory(self.data_dir)
         for directory in (
             self.data_dir,
-            self.inbox_dir,
             self.processed_dir,
             self.review_dir,
             self.manual_entries_dir,
@@ -565,7 +596,7 @@ class LocalDatabase:
             [
                 self.settings.household_id,
                 str(source_file.resolve()),
-                _inbox_relative_name(source_file, self.settings.inbox_dir),
+                _accounts_relative_name(source_file, self.settings.accounts_dir),
                 stat.st_size,
                 file_sha256,
                 status,
@@ -594,7 +625,7 @@ class LocalDatabase:
         self._insert_event_values(
             connection=connection,
             source_path=str(source_file.resolve()),
-            file_name=_inbox_relative_name(source_file, self.settings.inbox_dir),
+            file_name=_accounts_relative_name(source_file, self.settings.accounts_dir),
             file_size_bytes=stat.st_size,
             file_sha256=file_sha256,
             status=status,
@@ -661,8 +692,8 @@ class LocalIngestionPipeline:
         for legacy_dir in (self.settings.processed_dir, self.settings.review_dir):
             for source_file in legacy_dir.iterdir():
                 if source_file.is_file():
-                    restored = _safe_move(source_file, self.settings.inbox_dir)
-                    logger.info("Restored legacy file to Inbox: %s", restored.name)
+                    restored = _safe_move(source_file, self.settings.accounts_dir)
+                    logger.info("Restored legacy file to accounts: %s", restored.name)
 
     def run_once(self) -> dict[str, int]:
         summary = {
@@ -680,7 +711,7 @@ class LocalIngestionPipeline:
             "sheets_export_errors": 0,
         }
         files = sorted(
-            (path for path in self.settings.inbox_dir.rglob("*") if path.is_file()),
+            (path for path in self.settings.accounts_dir.rglob("*") if path.is_file()),
             key=lambda path: path.stat().st_mtime,
         )
         current_paths = {str(path.resolve()) for path in files}
@@ -702,8 +733,8 @@ class LocalIngestionPipeline:
             except Exception:
                 summary["errors"] += 1
                 logger.exception(
-                    "Transient failure processing %s; leaving it in Inbox",
-                    _inbox_relative_name(source_file, self.settings.inbox_dir),
+                    "Transient failure processing %s; leaving it in accounts",
+                    _accounts_relative_name(source_file, self.settings.accounts_dir),
                 )
 
         self._drain_manual_entries(summary)
@@ -808,7 +839,7 @@ class LocalIngestionPipeline:
             return "unchanged"
 
         try:
-            account_id = _account_id_from_folder(source_file, self.settings.inbox_dir)
+            account_id = _account_id_from_folder(source_file, self.settings.accounts_dir)
         except FileParseError as exc:
             return self._reject(source_file, started_at, exc.code, str(exc), file_sha256)
 
@@ -841,7 +872,7 @@ class LocalIngestionPipeline:
         )
         logger.info(
             "Synced %s to account %s: %d transaction(s), status=%s",
-            _inbox_relative_name(source_file, self.settings.inbox_dir),
+            _accounts_relative_name(source_file, self.settings.accounts_dir),
             account_id,
             len(transactions),
             status,
@@ -864,8 +895,8 @@ class LocalIngestionPipeline:
             error_message=error_message,
         )
         logger.warning(
-            "Needs Review (kept in Inbox): %s (%s)",
-            _inbox_relative_name(source_file, self.settings.inbox_dir),
+            "Needs Review (kept in accounts): %s (%s)",
+            _accounts_relative_name(source_file, self.settings.accounts_dir),
             error_message,
         )
         return "needs_review"
@@ -1002,16 +1033,16 @@ def _quarantine_manual_entry(path: Path) -> Path:
     return target
 
 
-def _inbox_relative_name(source_file: Path, inbox_dir: Path) -> str:
-    return source_file.resolve().relative_to(inbox_dir.resolve()).as_posix()
+def _accounts_relative_name(source_file: Path, accounts_dir: Path) -> str:
+    return source_file.resolve().relative_to(accounts_dir.resolve()).as_posix()
 
 
-def _account_id_from_folder(source_file: Path, inbox_dir: Path) -> str:
-    relative_path = source_file.resolve().relative_to(inbox_dir.resolve())
+def _account_id_from_folder(source_file: Path, accounts_dir: Path) -> str:
+    relative_path = source_file.resolve().relative_to(accounts_dir.resolve())
     if len(relative_path.parts) < 2:
         raise FileParseError(
             "missing_account_folder",
-            "Place the file inside Inbox/<account_id>/ so its account is unambiguous",
+            "Place the file inside accounts/<account_id>/ so its account is unambiguous",
         )
 
     folder_name = relative_path.parts[0]
@@ -1066,7 +1097,7 @@ def main() -> int:
         logger.info("Run summary: %s", pipeline.run_once())
         return 0
 
-    logger.info("Watching %s every %d second(s)", settings.inbox_dir, args.interval)
+    logger.info("Watching %s every %d second(s)", settings.accounts_dir, args.interval)
     try:
         while True:
             summary = pipeline.run_once()

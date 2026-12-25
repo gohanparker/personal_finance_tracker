@@ -28,11 +28,11 @@ class LocalIngestionTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def account_file(self, name: str, account: str = "everyday") -> Path:
-        account_dir = self.settings.inbox_dir / account
+        account_dir = self.settings.accounts_dir / account
         account_dir.mkdir(parents=True, exist_ok=True)
         return account_dir / name
 
-    def test_valid_file_populates_database_and_stays_in_inbox(self):
+    def test_valid_file_populates_database_and_stays_in_accounts(self):
         statement = self.account_file("statement.csv")
         statement.write_text(VALID_CSV, encoding="utf-8")
 
@@ -148,7 +148,7 @@ class LocalIngestionTests(unittest.TestCase):
             ).fetchone()[0]
             self.assertTrue(source_uri.endswith("/copy.csv"))
 
-    def test_unsupported_file_stays_in_inbox_for_review(self):
+    def test_unsupported_file_stays_in_accounts_for_review(self):
         notes = self.account_file("notes.docx")
         notes.write_bytes(b"not supported")
 
@@ -165,8 +165,8 @@ class LocalIngestionTests(unittest.TestCase):
         result = self.pipeline.run_once()
         self.assertEqual(1, result["unchanged"])
 
-    def test_file_at_inbox_root_requires_account_folder(self):
-        statement = self.settings.inbox_dir / "statement.csv"
+    def test_file_at_accounts_root_requires_account_folder(self):
+        statement = self.settings.accounts_dir / "statement.csv"
         statement.write_text(VALID_CSV, encoding="utf-8")
 
         result = self.pipeline.run_once()
@@ -179,6 +179,41 @@ class LocalIngestionTests(unittest.TestCase):
                 [str(statement.resolve())],
             ).fetchone()[0]
             self.assertEqual("missing_account_folder", error_code)
+
+    def test_legacy_inbox_folder_is_renamed_to_accounts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data_dir = Path(temp) / "finance"
+            legacy_statement = data_dir / "Inbox" / "everyday" / "statement.csv"
+            legacy_statement.parent.mkdir(parents=True)
+            legacy_statement.write_text(VALID_CSV, encoding="utf-8")
+
+            pipeline = LocalIngestionPipeline(LocalSettings(data_dir=data_dir))
+            result = pipeline.run_once()
+
+            self.assertFalse((data_dir / "Inbox").exists())
+            self.assertTrue((data_dir / "accounts" / "everyday" / "statement.csv").exists())
+            self.assertEqual(1, result["processed"])
+
+    def test_legacy_inbox_folder_merges_into_existing_accounts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data_dir = Path(temp) / "finance"
+            existing = data_dir / "accounts" / "everyday" / "existing.csv"
+            existing.parent.mkdir(parents=True)
+            existing.write_text(
+                "Date,Description,Amount,Currency\n01/08/2026,Coffee,-5.50,AUD\n",
+                encoding="utf-8",
+            )
+            legacy_statement = data_dir / "Inbox" / "savings" / "legacy.csv"
+            legacy_statement.parent.mkdir(parents=True)
+            legacy_statement.write_text(VALID_CSV, encoding="utf-8")
+
+            pipeline = LocalIngestionPipeline(LocalSettings(data_dir=data_dir))
+            result = pipeline.run_once()
+
+            self.assertFalse((data_dir / "Inbox").exists())
+            self.assertTrue(existing.exists())
+            self.assertTrue((data_dir / "accounts" / "savings" / "legacy.csv").exists())
+            self.assertEqual(2, result["processed"])
 
     def test_account_folder_overrides_csv_account_column(self):
         statement = self.account_file("statement.csv", account="Amex Platinum")
