@@ -14,6 +14,7 @@ local_data/
   manual_entries/            Queue of phone-entered transactions (drained by the watcher)
   finance.duckdb  Dedicated analytical database
   mobile_access.json         Auto-generated pin for the optional Android app API
+  mobile_sessions.json       Hashed 30-day app sessions (survive desktop restarts)
 ```
 
 A lightweight Python process recursively reconciles `accounts` with DuckDB every 10 seconds. The first folder below `accounts` becomes the stable account ID: for example, `accounts/Amex Platinum/statement.pdf` produces `account_id = amex_platinum`. Imported files stay in their account folder. Adding or changing a file updates its transactions, and deleting it removes its transactions. Unsupported or ambiguous files also remain in `accounts` and appear as `Needs Review` on the dashboard. A Streamlit dashboard is available only on your computer at `http://127.0.0.1:8501`.

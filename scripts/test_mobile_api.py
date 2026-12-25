@@ -9,7 +9,7 @@ from pathlib import Path
 import duckdb
 
 from scripts.local_ingestion import LocalIngestionPipeline, LocalSettings
-from scripts.mobile_api import ACCESS_FILE_NAME, create_app, resolve_pin, slugify
+from scripts.mobile_api import ACCESS_FILE_NAME, SESSIONS_FILE_NAME, create_app, resolve_pin, slugify
 
 
 VALID_CSV = (
@@ -113,6 +113,46 @@ class MobileApiAuthTests(MobileApiTestCase):
 
         after = self.client.get("/api/sync", headers=headers)
         self.assertEqual(401, after.status_code)
+
+    def test_session_survives_api_restart_and_is_stored_hashed(self):
+        headers = self.auth_headers()
+        token = headers["Authorization"].split(" ", 1)[1]
+        sessions_file = self.data_dir / SESSIONS_FILE_NAME
+        self.assertTrue(sessions_file.exists())
+        self.assertNotIn(token, sessions_file.read_text(encoding="utf-8"))
+
+        restarted_app = create_app(self.data_dir, pin="2468", max_upload_mb=2)
+        restarted_client = restarted_app.test_client()
+        self.assertEqual(200, restarted_client.get("/api/sync", headers=headers).status_code)
+
+        logout = restarted_client.post("/api/logout", headers=headers)
+        self.assertEqual(200, logout.status_code)
+        third_app = create_app(self.data_dir, pin="2468", max_upload_mb=2)
+        self.assertEqual(
+            401,
+            third_app.test_client().get("/api/sync", headers=headers).status_code,
+        )
+
+    def test_changing_pin_invalidates_saved_sessions(self):
+        headers = self.auth_headers()
+        changed_app = create_app(self.data_dir, pin="9999", max_upload_mb=2)
+        client = changed_app.test_client()
+
+        self.assertEqual(401, client.get("/api/sync", headers=headers).status_code)
+        self.assertEqual(200, client.post("/api/login", json={"pin": "9999"}).status_code)
+
+    def test_corrupt_sessions_file_is_ignored(self):
+        (self.data_dir / SESSIONS_FILE_NAME).write_text("{broken", encoding="utf-8")
+        restarted_app = create_app(self.data_dir, pin="2468", max_upload_mb=2)
+        client = restarted_app.test_client()
+        login = client.post("/api/login", json={"pin": "2468"})
+
+        self.assertEqual(200, login.status_code)
+        token = login.get_json()["token"]
+        self.assertEqual(
+            200,
+            client.get("/api/sync", headers={"Authorization": f"Bearer {token}"}).status_code,
+        )
 
     def test_token_expires(self):
         expired_app = create_app(

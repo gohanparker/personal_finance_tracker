@@ -38,7 +38,7 @@ The API requires a PIN to issue a session token. Resolution order:
 2. The `FINANCE_APP_PIN` environment variable.
 3. An auto-generated 6-digit PIN stored in `local_data\mobile_access.json` (created on first start, mode `0600`, reused afterwards).
 
-The startup log prints the PIN source and the PIN file location. The PIN file is inside the git-ignored `local_data` folder; keep it private. `mobile_access.json` is only for the app API, not your bank credentials.
+The startup log prints the PIN source and the PIN file location. The PIN file is inside the git-ignored `local_data` folder; keep it private. `mobile_access.json` is only for the app API, not your bank credentials. Active app sessions are saved hashed in `local_data\mobile_sessions.json` so they survive desktop restarts.
 
 ### Manual start (optional)
 
@@ -153,7 +153,7 @@ All responses are JSON. Protected endpoints require `Authorization: Bearer <toke
 | `POST /api/transactions` | yes | `{"transaction_id":"<uuid>"?,"date":"YYYY-MM-DD","description","amount","type":"expense"\|"income","account","currency","category"?, "counterparty"?}` | `202 {"status":"queued","transaction_id","account_id","amount","currency","message"}` (`invalid_transaction_id` for a malformed ID) |
 | `POST /api/upload` | yes | multipart form fields `account`, `file` (`.csv` or `.pdf`) | `201 {"status":"queued","account_id","file_name","size_bytes","message"}`; `413 file_too_large` above 25 MB by default |
 
-Validation errors return `400` with `{"error":"code","message":"..."}`. Tokens live in API memory for 30 days by default (so a restart of the API requires signing in again). Failed logins are rate-limited per client address (8 failures per 5 minutes by default). API responses send `Cache-Control: no-store` and basic security headers.
+Validation errors return `400` with `{"error":"code","message":"..."}`. Session tokens last 30 days by default and are saved as SHA-256 hashes in `local_data\mobile_sessions.json`, so restarting the API keeps the tablet signed in. Logging out, changing the PIN, or deleting that file invalidates saved sessions. Failed logins are rate-limited per client address (8 failures per 5 minutes by default). API responses send `Cache-Control: no-store` and basic security headers.
 
 Example from PowerShell:
 
@@ -168,7 +168,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8502/api/sync -Headers $headers
 
 - Data stays on the phone and the laptop. There is no cloud dependency, analytics, or third-party service.
 - The app's manifest sets `allowBackup="false"` and allows cleartext traffic so it can talk to the local/Tailscale API. Use Tailscale or a trusted home network; never expose port `8502` to the internet.
-- The PIN is never stored on the phone. The session token is stored in app-private DataStore. Signing in again or disconnecting clears it.
+- The PIN is never stored on the phone. The session token is stored in app-private DataStore. The API stores only SHA-256 hashes of active tokens with their expiry in `local_data\mobile_sessions.json` (mode `0600`); signing out, changing the PIN, or disconnecting clears sessions.
 - Statement files picked on the phone are copied into app-private storage (`filesDir/pending_uploads`) and deleted after the desktop accepts them (or when you discard/erase). The desktop copy lives in `local_data\accounts` and is covered by your normal `local_data` backups.
 - Anyone with access to the laptop's `local_data` folder can read the PIN file and data; protect the laptop account and back up `local_data` appropriately.
 
@@ -186,10 +186,10 @@ Invoke-RestMethod -Uri http://127.0.0.1:8502/api/sync -Headers $headers
 | --- | --- |
 | App says it can't reach the desktop app | Laptop is awake, `start-local.ps1` is running, both devices are on Tailscale or the same Wi-Fi, Windows Firewall allows Python on that network, and the URL includes `http://` and `:8502`. Test `/api/ping` from the phone browser. |
 | "Incorrect PIN" | Use the PIN printed in the API log or in `local_data\mobile_access.json` (unless `FINANCE_APP_PIN`/`--pin` overrides it). Wait 5 minutes if you hit the rate limit. |
-| Sign-in keeps asking for PIN after API restart | Tokens are in-memory; sign in again with the PIN. |
+| Sign-in keeps asking for PIN after API restart | Sessions are saved in `local_data\mobile_sessions.json` and survive restarts. If that file was deleted, the PIN changed, or 30 days passed, sign in again with the PIN. |
 | Entry stays "Waiting to sync" | Desktop unreachable or watcher not running: check the Dashboard sync card error and ensure the watcher process is alive. Queued items are retried on the next sync. |
 | Entry shows "Failed" | The desktop API rejected it (for example an invalid amount or unsupported file). Read the reason shown under the item, discard it, and re-add with corrected details. |
 | Upload shows "Waiting to upload" after being accepted | The API accepted the file and it is waiting in the desktop `accounts` folder for the watcher; follow-up syncs will show the import in "Recent desktop imports". |
 | Upload failed with "Only CSV and PDF statements are supported" | The file name must end in `.csv` or `.pdf`; re-pick the correct file. Files over 25 MB are rejected. |
-| Session expired banner | Token lifetime elapsed or was revoked; enter the PIN. Local data remains available until you sign back in. |
+| Session expired banner | The token lifetime elapsed (30 days), the PIN changed, or the token was revoked; enter the PIN. Local data remains available until you sign back in. |
 | Watcher stopped importing | Run `stop-local.ps1` then `start-local.ps1` and check the API log. Invalid manual entries are quarantined next to the queue as `*.json.invalid`. |

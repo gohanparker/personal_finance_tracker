@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import logging
@@ -30,6 +31,7 @@ logger = logging.getLogger("finance-mobile-api")
 
 API_VERSION = 1
 ACCESS_FILE_NAME = "mobile_access.json"
+SESSIONS_FILE_NAME = "mobile_sessions.json"
 PIN_PATTERN = re.compile(r"^[0-9]{4,12}$")
 CURRENCY_PATTERN = re.compile(r"^[A-Z]{3}$")
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -111,12 +113,17 @@ def _load_or_create_access_pin(data_dir: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 @dataclass
 class AuthManager:
     pin: str
     token_ttl_seconds: int = 30 * 24 * 3600
     max_failures: int = 8
     failure_window_seconds: int = 300
+    sessions_path: Path | None = None
     _tokens: dict[str, float] = field(default_factory=dict)
     _failures: dict[str, deque[float]] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -124,6 +131,74 @@ class AuthManager:
 
     def __post_init__(self) -> None:
         self._pin_bytes = self.pin.encode("utf-8")
+        self._load_sessions()
+
+    def _pin_fingerprint(self) -> str:
+        return hashlib.sha256(f"finance-app-pin:{self.pin}".encode("utf-8")).hexdigest()
+
+    def _load_sessions(self) -> None:
+        if self.sessions_path is None:
+            return
+        try:
+            payload = json.loads(self.sessions_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Could not read saved sessions from %s (%s); starting with none",
+                self.sessions_path,
+                exc,
+            )
+            return
+        if not isinstance(payload, dict):
+            return
+        if payload.get("pin_fingerprint") != self._pin_fingerprint():
+            logger.info("Ignoring saved sessions because the app PIN changed")
+            return
+        sessions = payload.get("sessions")
+        if not isinstance(sessions, list):
+            return
+        now = time.time()
+        loaded = 0
+        for entry in sessions:
+            if not isinstance(entry, dict):
+                continue
+            token_hash = entry.get("token_sha256")
+            expires_at = entry.get("expires_at")
+            if not isinstance(token_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", token_hash):
+                continue
+            if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
+                continue
+            if expires_at <= now:
+                continue
+            self._tokens[token_hash] = float(expires_at)
+            loaded += 1
+        if loaded:
+            logger.info("Loaded %d saved app session(s) from %s", loaded, self.sessions_path)
+
+    def _save_sessions_locked(self, now: float) -> None:
+        if self.sessions_path is None:
+            return
+        self._tokens = {key: expiry for key, expiry in self._tokens.items() if expiry > now}
+        payload = {
+            "version": 1,
+            "pin_fingerprint": self._pin_fingerprint(),
+            "sessions": [
+                {"token_sha256": key, "expires_at": expiry}
+                for key, expiry in sorted(self._tokens.items(), key=lambda item: item[1])
+            ],
+        }
+        try:
+            self.sessions_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.sessions_path.with_name(f".{self.sessions_path.name}.tmp")
+            tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, self.sessions_path)
+        except OSError:
+            logger.exception("Could not save app sessions to %s", self.sessions_path)
 
     def verify_pin(self, candidate: str) -> bool:
         return hmac.compare_digest(candidate.encode("utf-8"), self._pin_bytes)
@@ -163,25 +238,28 @@ class AuthManager:
         expires_at = _utc_now() + timedelta(seconds=self.token_ttl_seconds)
         now = time.time()
         with self._lock:
-            for stale in [key for key, expiry in self._tokens.items() if expiry <= now]:
-                self._tokens.pop(stale, None)
-            self._tokens[token] = expires_at.timestamp()
+            self._tokens[_hash_token(token)] = expires_at.timestamp()
+            self._save_sessions_locked(now)
         return token, expires_at
 
     def validate_token(self, token: str) -> bool:
+        token_hash = _hash_token(token)
         now = time.time()
         with self._lock:
-            expires_at = self._tokens.get(token)
+            expires_at = self._tokens.get(token_hash)
             if expires_at is None:
                 return False
             if expires_at <= now:
-                self._tokens.pop(token, None)
+                self._tokens.pop(token_hash, None)
+                self._save_sessions_locked(now)
                 return False
             return True
 
     def revoke_token(self, token: str) -> None:
+        token_hash = _hash_token(token)
         with self._lock:
-            self._tokens.pop(token, None)
+            if self._tokens.pop(token_hash, None) is not None:
+                self._save_sessions_locked(time.time())
 
 
 # ---------------------------------------------------------------------------
@@ -526,6 +604,7 @@ def create_app(
         token_ttl_seconds=token_ttl_seconds,
         max_failures=max_login_failures,
         failure_window_seconds=login_failure_window_seconds,
+        sessions_path=data_dir / SESSIONS_FILE_NAME,
     )
     upload_lock = threading.Lock()
     app.extensions["finance_auth"] = auth
