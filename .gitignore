@@ -9,3 +9,16 @@ __pycache__/
 ingestion_placeholder.tmp
 .venv-local/
 local_data/
+
+# Android app
+android/.gradle/
+android/.kotlin/
+android/.idea/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+*.apk
+*.aab
+*.keystore
+*.jks

@@ -4,6 +4,8 @@
 
 The tracker can run entirely on this computer using a local source-of-truth folder, DuckDB, and a local dashboard. Files stay in the folder: additions and changes are imported, while deletions remove the corresponding transactions. It requires no Google Drive or cloud billing. Start with [LOCAL_SETUP.md](LOCAL_SETUP.md).
 
+An optional native Android app keeps its own local database on your phone and syncs with this desktop tracker through a local JSON API (no cloud services). See [MOBILE_APP.md](MOBILE_APP.md) for the desktop API, Tailscale/Wi-Fi connection, and APK build/install steps.
+
 The Google Cloud architecture below remains available as the future hosted scaling path.
 
 A scalable, Google-native personal finance tracker built around:
@@ -34,9 +36,11 @@ flowchart LR
 
 ```text
 workflow_settings.yaml       Dataform project settings template
-scripts/                     Deployment helpers and Google Apps Script client
+scripts/                     Deployment helpers, local tracker/API, and Google Apps Script client
+android/                     Native Kotlin + Jetpack Compose Android app (Room + sync)
 Dockerfile                   Cloud Run ingestion-service image
 requirements.txt             Pinned ingestion-service dependencies
+requirements-local.txt       Local tracker, dashboard, and phone API dependencies
 sql/bootstrap.sql            BigQuery datasets and raw tables
 sql/dataform_*               Dataform sources, transforms, marts, and assertions
 docs/                        Architecture notes

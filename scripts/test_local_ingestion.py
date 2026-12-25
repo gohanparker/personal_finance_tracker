@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -212,6 +213,176 @@ class LocalIngestionTests(unittest.TestCase):
                 "SELECT category_id FROM v_transactions"
             ).fetchone()[0]
             self.assertEqual("my_custom_category", category_id)
+
+    def write_manual_entry(self, name: str, **overrides) -> Path:
+        payload = {
+            "version": 1,
+            "transaction_id": "8a1f5c1e-2a64-4f5e-9f7e-1b2c3d4e5f60",
+            "household_id": "home",
+            "account_id": "everyday",
+            "transaction_date": "2026-08-05",
+            "description": "Woolworths",
+            "counterparty": None,
+            "category_input": None,
+            "transaction_type": "expense",
+            "amount": "12.50",
+            "currency": "AUD",
+        }
+        payload.update(overrides)
+        path = self.settings.manual_entries_dir / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_manual_entry_is_imported_categorized_and_removed(self):
+        entry_path = self.write_manual_entry("entry.json")
+
+        result = self.pipeline.run_once()
+
+        self.assertEqual(1, result["manual_added"])
+        self.assertEqual(0, result["manual_invalid"])
+        self.assertFalse(entry_path.exists())
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            row = connection.execute(
+                """
+                SELECT transaction_id, household_id, account_id, transaction_date,
+                       description, category_input, transaction_type, amount, currency,
+                       status, source_system, source_record_id, source_file_uri,
+                       category_id, signed_amount
+                FROM v_transactions
+                """
+            ).fetchone()
+            payload = json.loads(
+                connection.execute("SELECT source_payload FROM transactions").fetchone()[0]
+            )
+        self.assertEqual("8a1f5c1e-2a64-4f5e-9f7e-1b2c3d4e5f60", row[0])
+        self.assertEqual("home", row[1])
+        self.assertEqual("everyday", row[2])
+        self.assertEqual("2026-08-05", row[3].isoformat())
+        self.assertEqual("Woolworths", row[4])
+        self.assertIsNone(row[5])
+        self.assertEqual("expense", row[6])
+        self.assertEqual(12.5, float(row[7]))
+        self.assertEqual("AUD", row[8])
+        self.assertEqual("posted", row[9])
+        self.assertEqual("mobile_manual", row[10])
+        self.assertEqual(row[0], row[11])
+        self.assertIsNone(row[12])
+        self.assertEqual("groceries", row[13])
+        self.assertEqual(-12.5, float(row[14]))
+        self.assertEqual("mobile_manual", payload["origin"])
+
+        self.assertEqual(0, self.pipeline.run_once()["manual_added"])
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
+
+    def test_manual_entry_income_and_explicit_category(self):
+        self.write_manual_entry(
+            "income.json",
+            transaction_id="11111111-1111-4111-8111-111111111111",
+            transaction_type="income",
+            description="Monthly salary",
+            counterparty="Acme Pty Ltd",
+            amount=2500,
+        )
+        self.write_manual_entry(
+            "categorized.json",
+            transaction_id="22222222-2222-4222-8222-222222222222",
+            description="Woolworths",
+            category_input="dining",
+            amount="9.995",
+        )
+
+        result = self.pipeline.run_once()
+
+        self.assertEqual(2, result["manual_added"])
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            rows = {
+                row[0]: row[1:]
+                for row in connection.execute(
+                    """
+                    SELECT description, transaction_type, category_input, category_id,
+                           signed_amount, counterparty
+                    FROM v_transactions
+                    """
+                ).fetchall()
+            }
+        self.assertEqual(("income", None, "salary", 2500.0, "Acme Pty Ltd"), tuple(rows["Monthly salary"]))
+        self.assertEqual(("expense", "dining", "dining", -10.0, None), tuple(rows["Woolworths"]))
+
+    def test_manual_entry_upsert_replaces_existing_transaction(self):
+        self.write_manual_entry("first.json")
+        self.pipeline.run_once()
+        self.write_manual_entry("second.json", description="Aldi", amount="30.00", category_input=None)
+
+        result = self.pipeline.run_once()
+
+        self.assertEqual(1, result["manual_added"])
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT description, amount, category_id FROM v_transactions"
+            ).fetchall()
+        self.assertEqual([("Aldi", 30.0, "groceries")], [(r[0], float(r[1]), r[2]) for r in rows])
+        self.assertFalse((self.settings.manual_entries_dir / "first.json").exists())
+        self.assertFalse((self.settings.manual_entries_dir / "second.json").exists())
+
+    def test_invalid_manual_entries_are_quarantined(self):
+        invalid_payloads = {
+            "bad_json.json": "{not json",
+            "wrong_household.json": json.dumps(
+                {"transaction_id": "33333333-3333-4333-8333-333333333333", "household_id": "other"}
+            ),
+            "bad_account.json": json.dumps(
+                {
+                    "transaction_id": "44444444-4444-4444-8444-444444444444",
+                    "household_id": "home",
+                    "account_id": "Amex Platinum",
+                    "transaction_date": "2026-08-05",
+                    "description": "Coffee",
+                    "transaction_type": "expense",
+                    "amount": "5.00",
+                    "currency": "AUD",
+                }
+            ),
+            "tiny_amount.json": json.dumps(
+                {
+                    "transaction_id": "55555555-5555-4555-8555-555555555555",
+                    "household_id": "home",
+                    "account_id": "everyday",
+                    "transaction_date": "2026-08-05",
+                    "description": "Coffee",
+                    "transaction_type": "expense",
+                    "amount": "0.001",
+                    "currency": "AUD",
+                }
+            ),
+        }
+        for name, content in invalid_payloads.items():
+            (self.settings.manual_entries_dir / name).write_text(content, encoding="utf-8")
+
+        result = self.pipeline.run_once()
+
+        self.assertEqual(len(invalid_payloads), result["manual_invalid"])
+        self.assertEqual(0, result["manual_added"])
+        self.assertEqual(0, result["errors"])
+        for name in invalid_payloads:
+            self.assertFalse((self.settings.manual_entries_dir / name).exists())
+            self.assertTrue((self.settings.manual_entries_dir / f"{name}.invalid").exists())
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
+
+        (self.settings.manual_entries_dir / "bad_json.json").write_text("still bad", encoding="utf-8")
+        self.pipeline.run_once()
+        self.assertTrue((self.settings.manual_entries_dir / "bad_json.json.1.invalid").exists())
+
+    def test_local_data_and_tmp_files_are_ignored_by_manual_drain(self):
+        (self.settings.manual_entries_dir / ".entry.json.tmp").write_text("{}", encoding="utf-8")
+        (self.settings.manual_entries_dir / "notes.txt").write_text("hello", encoding="utf-8")
+
+        result = self.pipeline.run_once()
+
+        self.assertEqual(0, result["manual_added"])
+        self.assertEqual(0, result["manual_invalid"])
+        self.assertTrue((self.settings.manual_entries_dir / ".entry.json.tmp").exists())
 
     def test_editing_rules_recategorizes_unchanged_transactions(self):
         statement = self.account_file("statement.csv")

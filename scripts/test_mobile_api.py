@@ -1,0 +1,564 @@
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import duckdb
+
+from scripts.local_ingestion import LocalIngestionPipeline, LocalSettings
+from scripts.mobile_api import ACCESS_FILE_NAME, create_app, resolve_pin, slugify
+
+
+VALID_CSV = (
+    "Date,Description,Amount,Currency\n"
+    "01/08/2026,Coffee,-5.50,AUD\n"
+    "02/08/2026,Salary,2500.00,AUD\n"
+)
+
+
+class MobileApiTestCase(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name) / "finance"
+        self.settings = LocalSettings(data_dir=self.data_dir)
+        self.pipeline = LocalIngestionPipeline(self.settings)
+        self.app = create_app(self.data_dir, pin="2468", max_upload_mb=2)
+        self.client = self.app.test_client()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def login(self, pin="2468", client=None, **kwargs):
+        return (client or self.client).post("/api/login", json={"pin": pin}, **kwargs)
+
+    def auth_headers(self, pin="2468"):
+        response = self.login(pin)
+        self.assertEqual(200, response.status_code)
+        token = response.get_json()["token"]
+        return {"Authorization": f"Bearer {token}"}
+
+    def seed_statement(self):
+        statement = self.settings.inbox_dir / "everyday" / "statement.csv"
+        statement.parent.mkdir(parents=True, exist_ok=True)
+        statement.write_text(VALID_CSV, encoding="utf-8")
+        self.pipeline.run_once()
+
+    def upload(self, headers, account="everyday", content=b"Date,Description,Amount\n", name="statement.csv"):
+        data = {"account": account}
+        if content is not None:
+            data["file"] = (io.BytesIO(content), name)
+        return self.client.post(
+            "/api/upload", data=data, headers=headers, content_type="multipart/form-data"
+        )
+
+
+class MobileApiAuthTests(MobileApiTestCase):
+    def test_ping_is_public(self):
+        response = self.client.get("/api/ping")
+
+        self.assertEqual(200, response.status_code)
+        payload = response.get_json()
+        self.assertEqual("personal-finance-tracker", payload["service"])
+        self.assertEqual(1, payload["api_version"])
+        self.assertEqual("no-store", response.headers["Cache-Control"])
+        self.assertEqual("nosniff", response.headers["X-Content-Type-Options"])
+
+    def test_login_rejects_wrong_pin_and_accepts_correct_pin(self):
+        bad = self.login("0000")
+        self.assertEqual(401, bad.status_code)
+        self.assertEqual("invalid_pin", bad.get_json()["error"])
+
+        missing = self.client.post("/api/login", json={})
+        self.assertEqual(400, missing.status_code)
+        self.assertEqual("pin_required", missing.get_json()["error"])
+
+        malformed = self.client.post("/api/login", data="not json", content_type="text/plain")
+        self.assertEqual(400, malformed.status_code)
+        self.assertEqual("invalid_request", malformed.get_json()["error"])
+
+        good = self.login("2468")
+        self.assertEqual(200, good.status_code)
+        payload = good.get_json()
+        self.assertTrue(payload["token"])
+        self.assertEqual("home", payload["household_id"])
+        self.assertTrue(payload["expires_at"])
+
+    def test_protected_endpoints_require_bearer_token(self):
+        for method, path in (
+            ("get", "/api/sync"),
+            ("post", "/api/logout"),
+            ("post", "/api/transactions"),
+            ("post", "/api/upload"),
+        ):
+            with self.subTest(path=path):
+                response = getattr(self.client, method)(path)
+                self.assertEqual(401, response.status_code)
+                self.assertEqual("unauthorized", response.get_json()["error"])
+
+        wrong_scheme = self.client.get(
+            "/api/sync", headers={"Authorization": "Basic abc"}
+        )
+        self.assertEqual(401, wrong_scheme.status_code)
+
+    def test_logout_revokes_token(self):
+        headers = self.auth_headers()
+        self.assertEqual(200, self.client.get("/api/sync", headers=headers).status_code)
+
+        logout = self.client.post("/api/logout", headers=headers)
+        self.assertEqual(200, logout.status_code)
+        self.assertEqual("ok", logout.get_json()["status"])
+
+        after = self.client.get("/api/sync", headers=headers)
+        self.assertEqual(401, after.status_code)
+
+    def test_token_expires(self):
+        expired_app = create_app(
+            self.data_dir, pin="2468", token_ttl_seconds=0
+        )
+        client = expired_app.test_client()
+        response = self.login("2468", client=client)
+        token = response.get_json()["token"]
+
+        sync = client.get("/api/sync", headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(401, sync.status_code)
+
+    def test_unknown_endpoint_returns_json_404(self):
+        response = self.client.get("/api/nope")
+        self.assertEqual(404, response.status_code)
+        self.assertEqual("not_found", response.get_json()["error"])
+        self.assertEqual("no-store", response.headers["Cache-Control"])
+
+        wrong_method = self.client.get("/api/login")
+        self.assertEqual(405, wrong_method.status_code)
+        self.assertEqual("method_not_allowed", wrong_method.get_json()["error"])
+
+    def test_login_rate_limit_is_per_client_and_uses_retry_after(self):
+        for _ in range(8):
+            self.assertEqual(401, self.login("0000").status_code)
+
+        blocked = self.login("2468")
+        self.assertEqual(429, blocked.status_code)
+        self.assertEqual("rate_limited", blocked.get_json()["error"])
+        self.assertIn("Retry-After", blocked.headers)
+
+        other_client = self.login("2468", environ_base={"REMOTE_ADDR": "10.0.0.9"})
+        self.assertEqual(200, other_client.status_code)
+
+    def test_successful_login_clears_failure_counter(self):
+        for _ in range(7):
+            self.assertEqual(401, self.login("0000").status_code)
+        self.assertEqual(200, self.login("2468").status_code)
+
+        for _ in range(7):
+            self.assertEqual(401, self.login("0000").status_code)
+        self.assertEqual(200, self.login("2468").status_code)
+
+
+class MobileApiPinTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name) / "finance"
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_generated_pin_is_stored_reused_and_usable(self):
+        app = create_app(self.data_dir)
+        access_file = self.data_dir / ACCESS_FILE_NAME
+        self.assertTrue(access_file.exists())
+        stored = json.loads(access_file.read_text(encoding="utf-8"))
+        pin = stored["pin"]
+        self.assertRegex(pin, r"^[0-9]{6}$")
+
+        app2 = create_app(self.data_dir)
+        stored2 = json.loads(access_file.read_text(encoding="utf-8"))
+        self.assertEqual(pin, stored2["pin"])
+
+        client = app2.test_client()
+        login = client.post("/api/login", json={"pin": pin})
+        self.assertEqual(200, login.status_code)
+        self.assertEqual(401, client.post("/api/login", json={"pin": "999999"}).status_code)
+        self.assertEqual(200, app.test_client().post("/api/login", json={"pin": pin}).status_code)
+
+    def test_explicit_and_env_pins_override_file(self):
+        self.assertEqual("1357", resolve_pin(self.data_dir, explicit_pin="1357", env_pin="2468"))
+        self.assertEqual("2468", resolve_pin(self.data_dir, env_pin="2468"))
+        self.assertFalse((self.data_dir / ACCESS_FILE_NAME).exists())
+
+        app = create_app(self.data_dir, env_pin="4321")
+        client = app.test_client()
+        self.assertEqual(200, client.post("/api/login", json={"pin": "4321"}).status_code)
+        self.assertEqual(401, client.post("/api/login", json={"pin": "1234"}).status_code)
+
+    def test_invalid_pins_are_rejected(self):
+        for bad_pin in ("123", "1234567890123", "12ab", "１２３４"):
+            with self.subTest(pin=bad_pin):
+                with self.assertRaises(ValueError):
+                    resolve_pin(self.data_dir, explicit_pin=bad_pin)
+                with self.assertRaises(ValueError):
+                    create_app(self.data_dir, pin=bad_pin)
+
+    def test_corrupt_access_file_is_replaced(self):
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        (self.data_dir / ACCESS_FILE_NAME).write_text("{broken", encoding="utf-8")
+
+        pin = resolve_pin(self.data_dir)
+
+        self.assertRegex(pin, r"^[0-9]{6}$")
+        stored = json.loads((self.data_dir / ACCESS_FILE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(pin, stored["pin"])
+
+    def test_slugify(self):
+        self.assertEqual("amex_platinum", slugify(" Amex  Platinum "))
+        self.assertEqual("everyday", slugify("Everyday"))
+        self.assertEqual("", slugify("!!!"))
+
+
+class MobileApiSyncTests(MobileApiTestCase):
+    def test_sync_without_database_returns_empty_snapshot(self):
+        self.settings.database_path.unlink()
+        (self.settings.inbox_dir / "Savings Account").mkdir(parents=True, exist_ok=True)
+
+        response = self.client.get("/api/sync", headers=self.auth_headers())
+
+        self.assertEqual(200, response.status_code)
+        payload = response.get_json()
+        self.assertFalse(payload["initialized"])
+        self.assertEqual([], payload["transactions"])
+        self.assertEqual([], payload["imports"])
+        self.assertIn("savings_account", payload["accounts"])
+        self.assertEqual(["AUD"], payload["currencies"])
+        self.assertEqual("AUD", payload["default_currency"])
+        self.assertEqual("home", payload["household_id"])
+
+    def test_sync_returns_transactions_imports_and_filters(self):
+        self.seed_statement()
+        headers = self.auth_headers()
+
+        response = self.client.get("/api/sync", headers=headers)
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("no-store", response.headers["Cache-Control"])
+        payload = response.get_json()
+        self.assertTrue(payload["initialized"])
+        self.assertEqual(["everyday"], payload["accounts"])
+        self.assertEqual(["AUD"], payload["currencies"])
+        self.assertEqual(2, len(payload["transactions"]))
+        self.assertEqual("home", payload["household_id"])
+
+        by_description = {row["description"]: row for row in payload["transactions"]}
+        coffee = by_description["Coffee"]
+        self.assertEqual("everyday", coffee["account_id"])
+        self.assertEqual("2026-08-01", coffee["transaction_date"])
+        self.assertEqual("expense", coffee["transaction_type"])
+        self.assertEqual(-5.5, coffee["signed_amount"])
+        self.assertEqual(5.5, coffee["amount"])
+        self.assertEqual("AUD", coffee["currency"])
+        self.assertEqual("uncategorized", coffee["category_id"])
+        self.assertEqual("local_csv", coffee["source_system"])
+        self.assertIsInstance(coffee["amount"], float)
+        salary = by_description["Salary"]
+        self.assertEqual("income", salary["transaction_type"])
+        self.assertEqual("salary", salary["category_id"])
+        self.assertEqual(2500.0, salary["signed_amount"])
+
+        self.assertEqual(1, len(payload["imports"]))
+        self.assertEqual("everyday/statement.csv", payload["imports"][0]["file_name"])
+        self.assertEqual("processed", payload["imports"][0]["status"])
+        self.assertEqual(2, payload["imports"][0]["transaction_count"])
+
+    def test_other_household_transactions_are_not_exposed(self):
+        self.seed_statement()
+        other_app = create_app(self.data_dir, pin="2468", household_id="other")
+        client = other_app.test_client()
+        token = client.post("/api/login", json={"pin": "2468"}).get_json()["token"]
+
+        payload = client.get(
+            "/api/sync", headers={"Authorization": f"Bearer {token}"}
+        ).get_json()
+
+        self.assertEqual([], payload["transactions"])
+        self.assertEqual([], payload["imports"])
+
+
+class MobileApiTransactionTests(MobileApiTestCase):
+    def valid_payload(self, **overrides):
+        payload = {
+            "date": "2026-12-25",
+            "description": "Woolworths Metro",
+            "amount": 23.45,
+            "type": "expense",
+            "account": "Everyday",
+            "currency": "AUD",
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_queue_transaction_is_imported_by_watcher(self):
+        headers = self.auth_headers()
+
+        response = self.client.post(
+            "/api/transactions",
+            json=self.valid_payload(
+                account=" Amex Platinum ",
+                description="  Woolworths   Metro ",
+                amount="23.45",
+            ),
+            headers=headers,
+        )
+
+        self.assertEqual(202, response.status_code)
+        body = response.get_json()
+        self.assertEqual("queued", body["status"])
+        self.assertEqual("amex_platinum", body["account_id"])
+        self.assertEqual("23.45", body["amount"])
+        transaction_id = body["transaction_id"]
+        entry_path = self.settings.manual_entries_dir / f"{transaction_id}.json"
+        self.assertTrue(entry_path.exists())
+        entry = json.loads(entry_path.read_text(encoding="utf-8"))
+        self.assertEqual("amex_platinum", entry["account_id"])
+        self.assertEqual("Woolworths Metro", entry["description"])
+        self.assertEqual("23.45", entry["amount"])
+        self.assertEqual("home", entry["household_id"])
+
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
+
+        summary = self.pipeline.run_once()
+
+        self.assertEqual(1, summary["manual_added"])
+        self.assertFalse(entry_path.exists())
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            row = connection.execute(
+                """
+                SELECT transaction_id, account_id, description, transaction_type, amount,
+                       currency, status, source_system, source_record_id, category_id
+                FROM v_transactions
+                """
+            ).fetchone()
+        self.assertEqual(
+            (
+                transaction_id,
+                "amex_platinum",
+                "Woolworths Metro",
+                "expense",
+                23.45,
+                "AUD",
+                "posted",
+                "mobile_manual",
+                transaction_id,
+                "groceries",
+            ),
+            (row[0], row[1], row[2], row[3], float(row[4]), row[5], row[6], row[7], row[8], row[9]),
+        )
+
+        payload = self.client.get("/api/sync", headers=headers).get_json()
+        self.assertEqual(1, len(payload["transactions"]))
+        self.assertEqual(transaction_id, payload["transactions"][0]["transaction_id"])
+        self.assertEqual("groceries", payload["transactions"][0]["category_id"])
+        self.assertIn("amex_platinum", payload["accounts"])
+
+        self.assertEqual(0, self.pipeline.run_once()["manual_added"])
+
+    def test_queue_income_with_explicit_category_and_counterparty(self):
+        headers = self.auth_headers()
+
+        response = self.client.post(
+            "/api/transactions",
+            json=self.valid_payload(
+                type="income",
+                amount=2500,
+                description="Salary",
+                account="everyday",
+                category="  Bonus Pay ",
+                counterparty="  Acme   Pty Ltd ",
+            ),
+            headers=headers,
+        )
+
+        self.assertEqual(202, response.status_code)
+        self.pipeline.run_once()
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            row = connection.execute(
+                """
+                SELECT transaction_type, category_input, category_id, counterparty,
+                       signed_amount, source_system
+                FROM v_transactions
+                """
+            ).fetchone()
+        self.assertEqual(("income", "bonus_pay", "bonus_pay", "Acme Pty Ltd", 2500.0, "mobile_manual"), tuple(row))
+
+        payload = self.client.get("/api/sync", headers=headers).get_json()
+        self.assertEqual("AUD", payload["currencies"][0])
+        self.assertIn("everyday", payload["accounts"])
+
+    def test_client_transaction_id_is_used_and_idempotent(self):
+        headers = self.auth_headers()
+        client_id = "1b4e28ba-2fa1-11d2-883f-0016d3cca427"
+        payload = self.valid_payload(transaction_id=client_id.upper())
+
+        first = self.client.post("/api/transactions", json=payload, headers=headers)
+        self.assertEqual(202, first.status_code)
+        self.assertEqual(client_id, first.get_json()["transaction_id"])
+        entry_path = self.settings.manual_entries_dir / f"{client_id}.json"
+        self.assertTrue(entry_path.exists())
+        recorded = json.loads(entry_path.read_text(encoding="utf-8"))
+        self.assertEqual(client_id, recorded["transaction_id"])
+
+        self.assertEqual(1, self.pipeline.run_once()["manual_added"])
+
+        # Re-sending the same queue id replaces the entry; the watcher upserts the same row.
+        second = self.client.post("/api/transactions", json=payload, headers=headers)
+        self.assertEqual(202, second.status_code)
+        self.assertEqual(client_id, second.get_json()["transaction_id"])
+        self.assertEqual(1, self.pipeline.run_once()["manual_added"])
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            rows = connection.execute("SELECT transaction_id FROM transactions").fetchall()
+        self.assertEqual([(client_id,)], rows)
+
+    def test_validation_errors(self):
+        headers = self.auth_headers()
+        cases = [
+            ("bad transaction id", {"transaction_id": "not-a-uuid"}, "invalid_transaction_id"),
+            ("blank transaction id", {"transaction_id": "   "}, "invalid_transaction_id"),
+            ("numeric transaction id", {"transaction_id": 42}, "invalid_transaction_id"),
+            ("date", {"date": "2026-13-40"}, "invalid_date"),
+            ("date format", {"date": "25/12/2026"}, "invalid_date"),
+            ("blank description", {"description": "   "}, "invalid_description"),
+            ("long description", {"description": "x" * 201}, "invalid_description"),
+            ("bad type", {"type": "transfer"}, "invalid_type"),
+            ("text amount", {"amount": "abc"}, "invalid_amount"),
+            ("negative amount", {"amount": -5}, "invalid_amount"),
+            ("zero amount", {"amount": 0}, "invalid_amount"),
+            ("tiny amount", {"amount": "0.001"}, "invalid_amount"),
+            ("bool amount", {"amount": True}, "invalid_amount"),
+            ("huge amount", {"amount": "1000000001"}, "invalid_amount"),
+            ("nan amount", {"amount": "nan"}, "invalid_amount"),
+            ("blank account", {"account": "!!!"}, "invalid_account"),
+            ("missing account", {"account": None}, "invalid_account"),
+            ("bad currency", {"currency": "AUDX"}, "invalid_currency"),
+            ("symbol category", {"category": "!!!"}, "invalid_category"),
+            ("long counterparty", {"counterparty": "x" * 121}, "invalid_counterparty"),
+        ]
+        for label, overrides, expected_code in cases:
+            with self.subTest(label):
+                response = self.client.post(
+                    "/api/transactions", json=self.valid_payload(**overrides), headers=headers
+                )
+                self.assertEqual(400, response.status_code)
+                self.assertEqual(expected_code, response.get_json()["error"])
+
+        self.assertEqual([], list(self.settings.manual_entries_dir.glob("*.json")))
+
+    def test_non_object_body_is_rejected(self):
+        headers = self.auth_headers()
+        response = self.client.post("/api/transactions", json=["not", "an", "object"], headers=headers)
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("invalid_request", response.get_json()["error"])
+
+    def test_transaction_requires_auth(self):
+        response = self.client.post("/api/transactions", json=self.valid_payload())
+        self.assertEqual(401, response.status_code)
+        self.assertEqual([], list(self.settings.manual_entries_dir.glob("*.json")))
+
+
+class MobileApiUploadTests(MobileApiTestCase):
+    def test_upload_saves_to_account_inbox_and_watcher_imports_it(self):
+        headers = self.auth_headers()
+        csv_bytes = (
+            "Date,Description,Amount,Currency\n"
+            "03/08/2026,Metro Coffee,-4.80,AUD\n"
+            "04/08/2026,Refund,10.00,AUD\n"
+        ).encode("utf-8")
+
+        response = self.upload(
+            headers, account="Amex Platinum", content=csv_bytes, name="../../My Statement.CSV"
+        )
+
+        self.assertEqual(201, response.status_code)
+        body = response.get_json()
+        self.assertEqual("queued", body["status"])
+        self.assertEqual("amex_platinum", body["account_id"])
+        self.assertEqual("amex_platinum/My_Statement.csv", body["file_name"])
+        self.assertEqual(len(csv_bytes), body["size_bytes"])
+        destination = self.settings.inbox_dir / "amex_platinum" / "My_Statement.csv"
+        self.assertTrue(destination.exists())
+        self.assertEqual(csv_bytes, destination.read_bytes())
+        self.assertEqual([], list((self.data_dir / ".upload_tmp").iterdir()))
+
+        sync = self.client.get("/api/sync", headers=headers).get_json()
+        self.assertIn("amex_platinum", sync["accounts"])
+
+        summary = self.pipeline.run_once()
+        self.assertEqual(1, summary["processed"])
+        payload = self.client.get("/api/sync", headers=headers).get_json()
+        self.assertEqual(2, len(payload["transactions"]))
+        self.assertTrue(all(row["account_id"] == "amex_platinum" for row in payload["transactions"]))
+        self.assertEqual("amex_platinum/My_Statement.csv", payload["imports"][0]["file_name"])
+
+    def test_upload_with_same_name_does_not_overwrite_existing_file(self):
+        headers = self.auth_headers()
+
+        first = self.upload(headers, account="everyday", content=b"first", name="statement.csv")
+        second = self.upload(headers, account="everyday", content=b"second", name="statement.csv")
+
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(201, second.status_code)
+        self.assertEqual("everyday/statement.csv", first.get_json()["file_name"])
+        self.assertEqual("everyday/statement_1.csv", second.get_json()["file_name"])
+        self.assertEqual(b"first", (self.settings.inbox_dir / "everyday" / "statement.csv").read_bytes())
+        self.assertEqual(b"second", (self.settings.inbox_dir / "everyday" / "statement_1.csv").read_bytes())
+
+    def test_upload_validation_errors(self):
+        headers = self.auth_headers()
+
+        bad_account = self.upload(headers, account="!!!")
+        self.assertEqual(400, bad_account.status_code)
+        self.assertEqual("invalid_account", bad_account.get_json()["error"])
+
+        missing_file = self.client.post(
+            "/api/upload", data={"account": "everyday"}, headers=headers,
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(400, missing_file.status_code)
+        self.assertEqual("file_required", missing_file.get_json()["error"])
+
+        bad_extension = self.upload(headers, name="statement.docx", content=b"hello")
+        self.assertEqual(400, bad_extension.status_code)
+        self.assertEqual("unsupported_file_type", bad_extension.get_json()["error"])
+
+        empty = self.upload(headers, content=b"")
+        self.assertEqual(400, empty.status_code)
+        self.assertEqual("file_empty", empty.get_json()["error"])
+
+        self.assertEqual([], list((self.settings.inbox_dir / "everyday").glob("*")) if (self.settings.inbox_dir / "everyday").exists() else [])
+
+    def test_upload_size_limit_and_cleanup(self):
+        headers = self.auth_headers()
+        oversized = b"x" * (2 * 1024 * 1024 + 10)
+
+        response = self.upload(headers, content=oversized)
+
+        self.assertEqual(413, response.status_code)
+        self.assertEqual("file_too_large", response.get_json()["error"])
+        self.assertEqual([], list((self.data_dir / ".upload_tmp").iterdir()))
+        target_dir = self.settings.inbox_dir / "everyday"
+        self.assertFalse(target_dir.exists() and any(target_dir.iterdir()))
+
+        way_too_large = b"x" * (5 * 1024 * 1024)
+        response = self.upload(headers, content=way_too_large)
+        self.assertEqual(413, response.status_code)
+        self.assertEqual("file_too_large", response.get_json()["error"])
+        self.assertEqual([], list((self.data_dir / ".upload_tmp").iterdir()))
+
+    def test_upload_requires_auth(self):
+        response = self.upload({}, content=b"data")
+        self.assertEqual(401, response.status_code)
+        self.assertFalse((self.settings.inbox_dir / "everyday").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

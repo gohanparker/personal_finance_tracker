@@ -11,10 +11,14 @@ local_data/
       statement-2026-08.csv
     amex_credit_card/
       statement-2026-07.pdf
+  manual_entries/            Queue of phone-entered transactions (drained by the watcher)
   finance.duckdb  Dedicated analytical database
+  mobile_access.json         Auto-generated pin for the optional Android app API
 ```
 
 A lightweight Python process recursively reconciles `Inbox` with DuckDB every 10 seconds. The first folder below `Inbox` becomes the stable account ID: for example, `Inbox/Amex Platinum/statement.pdf` produces `account_id = amex_platinum`. Imported files stay in their account folder. Adding or changing a file updates its transactions, and deleting it removes its transactions. Unsupported or ambiguous files also remain in `Inbox` and appear as `Needs Review` on the dashboard. A Streamlit dashboard is available only on your computer at `http://127.0.0.1:8501`.
+
+For the optional native Android app, `start-local.ps1` also runs a local JSON API on port `8502`. The phone saves new transactions and statement uploads while offline, then sends them to the desktop when reachable; the API queues them as files in `local_data\manual_entries` or `local_data\Inbox\<account>`, and the same watcher imports them. See [MOBILE_APP.md](MOBILE_APP.md) for setup, sync details, and APK build/install instructions.
 
 Existing files in the legacy `Processed` and `Needs Review` folders are restored to `Inbox` automatically the next time the watcher starts.
 
@@ -34,11 +38,13 @@ The setup creates an isolated `.venv-local` Python environment and initializes t
 powershell -ExecutionPolicy Bypass -File .\scripts\start-local.ps1
 ```
 
-This starts the folder watcher in the background and opens the dashboard. Stop both managed processes with:
+This starts the folder watcher in the background, opens the dashboard, and starts the local JSON API for the Android app on port `8502` (default bind `0.0.0.0`; override with `FINANCE_API_HOST`/`FINANCE_API_PORT`). Stop all three managed processes with:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\stop-local.ps1
 ```
+
+The API PIN is generated in `local_data\mobile_access.json` on first start unless `FINANCE_APP_PIN` or `--pin` is supplied. See [MOBILE_APP.md](MOBILE_APP.md) for connecting the phone and building the APK.
 
 ## Daily use
 

@@ -4,12 +4,14 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import time
 import uuid
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +56,18 @@ class LocalSettings:
     def category_rules_path(self) -> Path:
         return self.data_dir / "category_rules.json"
 
+    @property
+    def manual_entries_dir(self) -> Path:
+        return self.data_dir / "manual_entries"
+
     def ensure_directories(self) -> None:
-        for directory in (self.data_dir, self.inbox_dir, self.processed_dir, self.review_dir):
+        for directory in (
+            self.data_dir,
+            self.inbox_dir,
+            self.processed_dir,
+            self.review_dir,
+            self.manual_entries_dir,
+        ):
             directory.mkdir(parents=True, exist_ok=True)
         ensure_category_rules_file(self.category_rules_path)
 
@@ -281,6 +293,52 @@ class LocalDatabase:
                 connection.rollback()
                 raise
         return changed
+
+    def upsert_manual_transaction(self, entry: dict[str, Any]) -> None:
+        now = datetime.now(timezone.utc)
+        with self._connect() as connection:
+            connection.begin()
+            try:
+                connection.execute(
+                    "DELETE FROM transactions WHERE transaction_id = ?",
+                    [entry["transaction_id"]],
+                )
+                connection.execute(
+                    "DELETE FROM transaction_category_assignments WHERE transaction_id = ?",
+                    [entry["transaction_id"]],
+                )
+                connection.execute(
+                    """
+                    INSERT INTO transactions (
+                      transaction_id, household_id, account_id, transaction_date,
+                      description, counterparty, category_input, transaction_type,
+                      amount, currency, status, source_system, source_record_id,
+                      source_file_uri, loaded_at, source_payload
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        entry["transaction_id"],
+                        entry["household_id"],
+                        entry["account_id"],
+                        entry["transaction_date"],
+                        entry["description"],
+                        entry["counterparty"],
+                        entry["category_input"],
+                        entry["transaction_type"],
+                        entry["amount"],
+                        entry["currency"],
+                        "posted",
+                        "mobile_manual",
+                        entry["transaction_id"],
+                        None,
+                        now,
+                        json.dumps({"origin": "mobile_manual", "entry": entry}, default=str),
+                    ],
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
     def sync_success(
         self,
@@ -614,6 +672,8 @@ class LocalIngestionPipeline:
             "needs_review": 0,
             "unchanged": 0,
             "removed": 0,
+            "manual_added": 0,
+            "manual_invalid": 0,
             "recategorized": 0,
             "errors": 0,
             "sheets_exported": 0,
@@ -646,6 +706,8 @@ class LocalIngestionPipeline:
                     _inbox_relative_name(source_file, self.settings.inbox_dir),
                 )
 
+        self._drain_manual_entries(summary)
+
         try:
             matcher = load_category_matcher(self.settings.category_rules_path)
             summary["recategorized"] = self.database.recategorize_transactions(matcher)
@@ -667,6 +729,7 @@ class LocalIngestionPipeline:
                 "duplicate",
                 "needs_review",
                 "removed",
+                "manual_added",
                 "recategorized",
             )
         )
@@ -680,6 +743,62 @@ class LocalIngestionPipeline:
                 summary["sheets_export_errors"] = 1
                 logger.exception("Google Sheets export failed; local data remains current")
         return summary
+
+    def _drain_manual_entries(self, summary: dict[str, int]) -> None:
+        entries_dir = self.settings.manual_entries_dir
+        if not entries_dir.is_dir():
+            return
+        for path in sorted(entries_dir.glob("*.json"), key=lambda item: item.name):
+            if not path.is_file():
+                continue
+            try:
+                entry = _parse_manual_entry(path, self.settings)
+            except ValueError as exc:
+                try:
+                    target = _quarantine_manual_entry(path)
+                except OSError:
+                    summary["errors"] += 1
+                    logger.exception("Could not quarantine invalid manual entry %s", path.name)
+                else:
+                    summary["manual_invalid"] += 1
+                    logger.warning(
+                        "Quarantined invalid manual entry %s as %s (%s)",
+                        path.name,
+                        target.name,
+                        exc,
+                    )
+                continue
+            except OSError:
+                summary["errors"] += 1
+                logger.exception("Could not read manual entry %s; will retry", path.name)
+                continue
+
+            try:
+                self.database.upsert_manual_transaction(entry)
+            except Exception:
+                summary["errors"] += 1
+                logger.exception("Failed to import manual entry %s; will retry", path.name)
+                continue
+
+            try:
+                path.unlink()
+            except OSError:
+                summary["errors"] += 1
+                logger.exception(
+                    "Imported manual transaction %s but could not remove %s",
+                    entry["transaction_id"],
+                    path.name,
+                )
+            else:
+                summary["manual_added"] += 1
+                logger.info(
+                    "Imported manual %s transaction %s (%s %.2f %s)",
+                    entry["transaction_type"],
+                    entry["transaction_id"],
+                    entry["account_id"],
+                    entry["amount"],
+                    entry["currency"],
+                )
 
     def _process(self, source_file: Path) -> str:
         started_at = datetime.now(timezone.utc)
@@ -752,6 +871,137 @@ class LocalIngestionPipeline:
         return "needs_review"
 
 
+_ACCOUNT_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_]{0,38}[a-z0-9])?$")
+_CATEGORY_ID_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*$")
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _parse_manual_entry(path: Path, settings: LocalSettings) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc.msg}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("entry must be a JSON object")
+
+    transaction_id = _manual_transaction_id(payload.get("transaction_id"))
+    household_id = str(payload.get("household_id") or "").strip().lower()
+    if household_id != settings.household_id:
+        raise ValueError(
+            f"household_id {household_id!r} does not match {settings.household_id!r}"
+        )
+
+    account_id = payload.get("account_id")
+    if not isinstance(account_id, str) or not _ACCOUNT_ID_RE.fullmatch(account_id):
+        raise ValueError("account_id must be a lowercase slug (a-z, 0-9, underscore)")
+
+    raw_date = payload.get("transaction_date")
+    if not isinstance(raw_date, str):
+        raise ValueError("transaction_date must be an ISO date (YYYY-MM-DD)")
+    try:
+        transaction_date = date.fromisoformat(raw_date)
+    except ValueError as exc:
+        raise ValueError("transaction_date must be an ISO date (YYYY-MM-DD)") from exc
+    if not 1970 <= transaction_date.year <= 2100:
+        raise ValueError("transaction_date is outside the supported range")
+
+    description = payload.get("description")
+    if not isinstance(description, str):
+        raise ValueError("description is required")
+    description = _WHITESPACE_RE.sub(" ", description).strip()
+    if not description:
+        raise ValueError("description is required")
+    if len(description) > 300:
+        raise ValueError("description is too long")
+
+    counterparty = payload.get("counterparty")
+    if counterparty is not None and not isinstance(counterparty, str):
+        raise ValueError("counterparty must be a string")
+    counterparty = _WHITESPACE_RE.sub(" ", counterparty or "").strip() or None
+    if counterparty and len(counterparty) > 120:
+        raise ValueError("counterparty is too long")
+
+    category_input = payload.get("category_input")
+    if category_input is not None and not isinstance(category_input, str):
+        raise ValueError("category_input must be a string")
+    category_text = (category_input or "").strip().lower()
+    if category_text:
+        if len(category_text) > 60 or not _CATEGORY_ID_RE.fullmatch(category_text):
+            raise ValueError("category_input must be a lowercase slug")
+        category_input = category_text
+    else:
+        category_input = None
+
+    transaction_type = payload.get("transaction_type")
+    if transaction_type not in ("expense", "income"):
+        raise ValueError("transaction_type must be 'expense' or 'income'")
+
+    amount = _manual_amount(payload.get("amount"))
+
+    currency = payload.get("currency")
+    if not isinstance(currency, str):
+        raise ValueError("currency must be a three-letter code")
+    currency = currency.strip().upper()
+    if not _CURRENCY_RE.fullmatch(currency):
+        raise ValueError("currency must be a three-letter code")
+
+    return {
+        "transaction_id": transaction_id,
+        "household_id": household_id,
+        "account_id": account_id,
+        "transaction_date": transaction_date,
+        "description": description,
+        "counterparty": counterparty,
+        "category_input": category_input,
+        "transaction_type": transaction_type,
+        "amount": amount,
+        "currency": currency,
+    }
+
+
+def _manual_transaction_id(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("transaction_id is required")
+    try:
+        return str(uuid.UUID(value.strip()))
+    except ValueError as exc:
+        raise ValueError("transaction_id must be a UUID") from exc
+
+
+def _manual_amount(value: Any) -> Decimal:
+    if value is None or isinstance(value, bool):
+        raise ValueError("amount must be a positive number")
+    if not isinstance(value, (int, float, str)):
+        raise ValueError("amount must be a positive number")
+    text = str(value).strip()
+    if not text:
+        raise ValueError("amount must be a positive number")
+    try:
+        amount = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("amount must be a positive number") from exc
+    if not amount.is_finite():
+        raise ValueError("amount must be a positive number")
+    if amount <= 0 or amount > Decimal("1000000000"):
+        raise ValueError("amount must be greater than 0 and at most 1000000000")
+    rounded = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if rounded <= 0:
+        raise ValueError("amount must be at least 0.01")
+    return rounded
+
+
+def _quarantine_manual_entry(path: Path) -> Path:
+    target = path.with_name(f"{path.name}.invalid")
+    counter = 1
+    while target.exists():
+        target = path.with_name(f"{path.name}.{counter}.invalid")
+        counter += 1
+    os.replace(path, target)
+    return target
+
+
 def _inbox_relative_name(source_file: Path, inbox_dir: Path) -> str:
     return source_file.resolve().relative_to(inbox_dir.resolve()).as_posix()
 
@@ -820,7 +1070,10 @@ def main() -> int:
     try:
         while True:
             summary = pipeline.run_once()
-            if summary["seen"] or summary["removed"]:
+            if any(
+                summary[key]
+                for key in ("seen", "removed", "manual_added", "manual_invalid", "errors")
+            ):
                 logger.info("Run summary: %s", summary)
             time.sleep(max(1, args.interval))
     except KeyboardInterrupt:
