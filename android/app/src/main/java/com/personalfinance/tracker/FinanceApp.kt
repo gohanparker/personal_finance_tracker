@@ -6,6 +6,7 @@ import com.personalfinance.tracker.work.SyncScheduler
 class FinanceApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        SyncScheduler.schedulePeriodic(this)
+        // Syncs are foreground/on-demand only now; stop any legacy scheduled work.
+        SyncScheduler.cancelLegacySync(this)
     }
 }

@@ -43,7 +43,6 @@ import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.util.UUID
 
-private const val FOREGROUND_SYNC_INTERVAL_MS = 60_000L
 private const val USERNAME_HINT =
     "Username must be 3 to 32 characters using letters, numbers, dots, dashes or underscores."
 private const val PIN_HINT = "PIN must be 4 to 12 digits."
@@ -190,9 +189,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private var followUpJob: Job? = null
-    private var foregroundLoopJob: Job? = null
     private var appInForeground = false
-    private var lastSyncAttemptAt = 0L
+    private var wasBackgrounded = false
     private var discoveryGeneration = 0
 
     init {
@@ -230,35 +228,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppForeground() {
         appInForeground = true
         _today.value = LocalDate.now()
-        startForegroundLoop()
+        // Cold-start sync is handled by init once the gate is known; every return
+        // from background triggers a fresh sync right away.
+        if (!wasBackgrounded) return
+        wasBackgrounded = false
         viewModelScope.launch {
             if (_gate.value !is Gate.Main) return@launch
             val current = settingsRepo.current()
             if (!current.hasValidSession()) return@launch
-            val now = System.currentTimeMillis()
-            if (now - lastSyncAttemptAt < 5_000) return@launch
-            lastSyncAttemptAt = now
             runSync(userInitiated = false)
         }
     }
 
     fun onAppBackground() {
         appInForeground = false
-        foregroundLoopJob?.cancel()
-        foregroundLoopJob = null
-    }
-
-    private fun startForegroundLoop() {
-        if (foregroundLoopJob?.isActive == true) return
-        foregroundLoopJob = viewModelScope.launch {
-            while (appInForeground) {
-                delay(FOREGROUND_SYNC_INTERVAL_MS)
-                if (!appInForeground || _gate.value !is Gate.Main) continue
-                val current = settingsRepo.current()
-                if (!current.hasValidSession()) continue
-                runSync(userInitiated = false)
-            }
-        }
+        wasBackgrounded = true
+        // Don't keep polling after the user leaves the app; the next foreground
+        // sync will refresh pending rows instead.
+        followUpJob?.cancel()
+        followUpJob = null
     }
 
     fun syncNow(userInitiated: Boolean = true) {
@@ -275,7 +263,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun runSync(userInitiated: Boolean) {
-        lastSyncAttemptAt = System.currentTimeMillis()
         val outcome = syncManager.sync()
         handleSyncOutcome(outcome, userInitiated)
         if (outcome is SyncOutcome.Success &&
@@ -334,7 +321,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         followUpJob = viewModelScope.launch {
             repeat(3) {
                 delay(11_000)
-                if (_gate.value !is Gate.Main) return@launch
+                if (!appInForeground || _gate.value !is Gate.Main) return@launch
                 val outcome = syncManager.sync()
                 if (outcome is SyncOutcome.AuthRequired) {
                     handleSyncOutcome(outcome, userInitiated = false)
@@ -665,14 +652,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             followUpJob?.cancel()
             discoveryGeneration++
             _signInOverlay.value = SignInOverlayState()
-            SyncScheduler.cancelAll(appContext)
+            SyncScheduler.cancelLegacySync(appContext)
             syncManager.clearLocalData()
             _selectedCurrency.value = ""
             _selectedAccount.value = null
             _dateFilter.value = DateFilter.All
             _today.value = LocalDate.now()
             _lastUsedAccount.value = ""
-            SyncScheduler.schedulePeriodic(appContext)
             _gate.value = Gate.Onboarding()
             startDiscovery()
         }
@@ -744,7 +730,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (canSyncNow) "Saved on phone. Syncing to desktop…"
                 else "Saved on phone. Sign in to sync to the desktop.",
             )
-            SyncScheduler.syncSoon(appContext)
             runSync(userInitiated = false)
             if (canSyncNow) scheduleFollowUpSync()
         }
@@ -784,7 +769,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     if (canSyncNow) "Statement saved on phone. Syncing to desktop…"
                     else "Statement saved on phone. Sign in to sync to the desktop.",
                 )
-                SyncScheduler.syncSoon(appContext)
                 runSync(userInitiated = false)
                 if (canSyncNow) scheduleFollowUpSync()
             } catch (exc: UploadException) {
