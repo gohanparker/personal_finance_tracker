@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.TrendingDown
 import androidx.compose.material.icons.rounded.TrendingUp
@@ -77,6 +78,7 @@ fun DashboardScreen(
     onCurrencySelected: (String) -> Unit,
     onAccountSelected: (String?) -> Unit,
     onSyncNow: () -> Unit,
+    onSignIn: () -> Unit,
 ) {
     var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -89,6 +91,7 @@ fun DashboardScreen(
     val queuedCount = pendingTransactions.count { it.state == PendingState.QUEUED } +
         pendingUploads.count { it.state == PendingState.QUEUED }
     val lastSyncAt = settings.lastSyncAt
+    val signedIn = settings.hasValidSession(nowMillis)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -119,7 +122,9 @@ fun DashboardScreen(
                 lastSyncAt = lastSyncAt,
                 queuedCount = queuedCount,
                 nowMillis = nowMillis,
+                signedIn = signedIn,
                 onSyncNow = onSyncNow,
+                onSignIn = onSignIn,
             )
         }
 
@@ -165,9 +170,12 @@ private fun SyncStatusCard(
     lastSyncAt: Long,
     queuedCount: Int,
     nowMillis: Long,
+    signedIn: Boolean,
     onSyncNow: () -> Unit,
+    onSignIn: () -> Unit,
 ) {
     val financeColors = LocalFinanceColors.current
+    val needsAttention = !signedIn || lastError != null
     FinanceCard {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -175,9 +183,9 @@ private fun SyncStatusCard(
                     CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
                 } else {
                     Icon(
-                        imageVector = if (lastError != null) Icons.Rounded.CloudOff else Icons.Rounded.CloudDone,
+                        imageVector = if (needsAttention) Icons.Rounded.CloudOff else Icons.Rounded.CloudDone,
                         contentDescription = null,
-                        tint = if (lastError != null) financeColors.warning else MaterialTheme.colorScheme.primary,
+                        tint = if (needsAttention) financeColors.warning else MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(22.dp),
                     )
                 }
@@ -185,6 +193,8 @@ private fun SyncStatusCard(
                 Column(modifier = Modifier.weight(1f)) {
                     val title = when {
                         syncing -> "Syncing…"
+                        !signedIn && lastSyncAt > 0L -> "Synced ${Validation.relativeTime(lastSyncAt, nowMillis)}"
+                        !signedIn -> "Signed out"
                         lastError != null -> "Sync paused"
                         lastSyncAt > 0L -> "Synced ${Validation.relativeTime(lastSyncAt, nowMillis)}"
                         else -> "Not synced yet"
@@ -197,6 +207,8 @@ private fun SyncStatusCard(
                     )
                     val detail = when {
                         syncing -> "Talking to the desktop app"
+                        !signedIn && queuedCount > 0 -> "$queuedCount waiting · sign in to sync"
+                        !signedIn -> "Showing your latest saved copy"
                         lastError != null && queuedCount > 0 -> "$queuedCount waiting · data safe on this phone"
                         lastError != null -> "Your data is safe on this phone"
                         queuedCount > 0 -> "$queuedCount change${if (queuedCount == 1) "" else "s"} waiting to sync"
@@ -209,19 +221,38 @@ private fun SyncStatusCard(
                     )
                 }
                 Spacer(Modifier.width(8.dp))
-                FilledTonalButton(onClick = onSyncNow, enabled = !syncing) {
-                    Icon(
-                        imageVector = Icons.Rounded.Sync,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Sync")
+                if (signedIn) {
+                    FilledTonalButton(onClick = onSyncNow, enabled = !syncing) {
+                        Icon(
+                            imageVector = Icons.Rounded.Sync,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Sync")
+                    }
+                } else {
+                    FilledTonalButton(onClick = onSignIn, enabled = !syncing) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Sign in")
+                    }
                 }
             }
-            if (!lastError.isNullOrBlank() && !syncing) {
+            if (!syncing && needsAttention) {
                 Spacer(Modifier.height(10.dp))
-                NoticeBanner(text = lastError, tone = NoticeTone.Warning)
+                NoticeBanner(
+                    text = if (!signedIn) {
+                        "Sign in to resume syncing. You're viewing the latest copy saved on this phone."
+                    } else {
+                        lastError.orEmpty()
+                    },
+                    tone = NoticeTone.Warning,
+                )
             }
         }
     }

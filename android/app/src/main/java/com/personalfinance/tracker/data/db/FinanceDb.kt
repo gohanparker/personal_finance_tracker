@@ -136,6 +136,9 @@ interface FinanceDao {
     @Query("SELECT * FROM meta")
     fun observeMeta(): Flow<List<MetaEntity>>
 
+    @Query("SELECT (SELECT COUNT(*) FROM transactions) + (SELECT COUNT(*) FROM imports) + (SELECT COUNT(*) FROM pending_transactions) + (SELECT COUNT(*) FROM pending_uploads) + (SELECT COUNT(*) FROM meta)")
+    suspend fun localRowCount(): Int
+
     @Query("SELECT * FROM pending_transactions ORDER BY createdAt ASC")
     suspend fun pendingTransactions(): List<PendingTransactionEntity>
 

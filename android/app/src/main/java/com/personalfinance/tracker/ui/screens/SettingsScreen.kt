@@ -55,7 +55,7 @@ fun SettingsScreen(
     settings: AppSettings,
     syncStatus: SyncStatus,
     onSyncNow: () -> Unit,
-    onSignInAgain: () -> Unit,
+    onSignIn: () -> Unit,
     onEraseLocalData: () -> Unit,
 ) {
     var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -66,7 +66,14 @@ fun SettingsScreen(
         }
     }
     var showEraseDialog by remember { mutableStateOf(false) }
-    val signedIn = settings.token.isNotBlank()
+    val signedIn = settings.hasValidSession(nowMillis)
+    val connectionBanner = when {
+        syncStatus.syncing -> null
+        !signedIn && settings.serverUrl.isNotBlank() ->
+            "Sign in to resume syncing. Your latest synced data is still available in the app."
+        !syncStatus.lastError.isNullOrBlank() -> syncStatus.lastError
+        else -> null
+    }
 
     Column(
         modifier = Modifier
@@ -97,7 +104,8 @@ fun SettingsScreen(
                     trailing = when {
                         syncStatus.syncing -> "Syncing…"
                         signedIn -> "Signed in"
-                        else -> "Signed out"
+                        settings.serverUrl.isBlank() -> "Not connected"
+                        else -> "Signed out · cached"
                     },
                 )
                 Spacer(Modifier.height(8.dp))
@@ -105,10 +113,10 @@ fun SettingsScreen(
                 InfoRow(label = "Household", value = settings.householdId.ifBlank { "home" })
                 InfoRow(
                     label = "Session",
-                    value = if (signedIn) {
-                        "Expires ${formatExpiry(settings.tokenExpiresAt)}"
-                    } else {
-                        "Signed out — enter your PIN"
+                    value = when {
+                        signedIn -> "Expires ${formatExpiry(settings.tokenExpiresAt)}"
+                        settings.serverUrl.isBlank() -> "Not connected"
+                        else -> "Signed out — cached data only"
                     },
                     valueColor = if (signedIn) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
                 )
@@ -122,9 +130,9 @@ fun SettingsScreen(
                 )
                 InfoRow(label = "Currency", value = settings.defaultCurrency.ifBlank { "AUD" })
 
-                if (!syncStatus.lastError.isNullOrBlank() && !syncStatus.syncing) {
+                if (connectionBanner != null) {
                     Spacer(Modifier.height(8.dp))
-                    NoticeBanner(text = syncStatus.lastError, tone = NoticeTone.Warning)
+                    NoticeBanner(text = connectionBanner, tone = NoticeTone.Warning)
                 }
 
                 Spacer(Modifier.height(14.dp))
@@ -147,11 +155,11 @@ fun SettingsScreen(
                         Text("Sync now")
                     }
                     OutlinedButton(
-                        onClick = onSignInAgain,
+                        onClick = onSignIn,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                     ) {
-                        Text("Sign in again")
+                        Text(if (signedIn) "Sign in again" else "Sign in")
                     }
                 }
             }
@@ -162,7 +170,7 @@ fun SettingsScreen(
                 SectionHeader(title = "Local data")
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "Transactions, pending changes and saved statement files live in this app's private storage on this phone. The desktop tracker stays the source of truth for imports, category rules and reporting.",
+                    text = "Your transactions, imports, pending changes and saved statement files live in this app's private storage, so the whole tracker works without the desktop. The desktop stays the source of truth whenever a sync succeeds.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -196,10 +204,11 @@ fun SettingsScreen(
             Column(modifier = Modifier.padding(16.dp)) {
                 SectionHeader(title = "How sync works")
                 Spacer(Modifier.height(8.dp))
+                Bullet("The full ledger is cached on this phone, so Dashboard, Add and Upload keep working when the desktop is off or unreachable.")
                 Bullet("New transactions and statement uploads are saved on the phone first, then sent automatically when the desktop app is reachable.")
-                Bullet("The desktop watcher imports them within about 10 seconds, and the app then pulls a fresh snapshot.")
-                Bullet("A full sync also runs when you open the app, when you tap Sync, and every 15 minutes in the background while online.")
-                Bullet("Your PIN is never stored. The session token is kept in app-private storage and cleared when you sign in again or disconnect.")
+                Bullet("The app syncs when you open it, every minute while it stays open, every 15 minutes in the background, and whenever you tap Sync.")
+                Bullet("If a sync can't complete, or your session needs renewing, the app keeps your latest synced copy and shows a sign-in prompt instead of hiding your data.")
+                Bullet("Your PIN is never stored. The session token is kept in app-private storage and replaced when you sign in again or cleared when you disconnect.")
             }
         }
 

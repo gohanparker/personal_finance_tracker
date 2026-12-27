@@ -42,12 +42,14 @@ import com.personalfinance.tracker.ui.screens.AddScreen
 import com.personalfinance.tracker.ui.screens.DashboardScreen
 import com.personalfinance.tracker.ui.screens.OnboardingScreen
 import com.personalfinance.tracker.ui.screens.SettingsScreen
+import com.personalfinance.tracker.ui.screens.SignInDialog
 import com.personalfinance.tracker.ui.screens.UploadScreen
 import kotlinx.coroutines.flow.collectLatest
 
 @Composable
 fun FinanceRoot(viewModel: AppViewModel) {
     val gate by viewModel.gate.collectAsStateWithLifecycle()
+    val signInOverlay by viewModel.signInOverlay.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val dashboard by viewModel.dashboard.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
@@ -82,6 +84,14 @@ fun FinanceRoot(viewModel: AppViewModel) {
             uploading = uploading,
             lastUsedAccount = lastUsedAccount,
             snackbarHostState = snackbarHostState,
+        )
+    }
+
+    if (signInOverlay.visible) {
+        SignInDialog(
+            state = signInOverlay,
+            onSignIn = viewModel::signInOverCached,
+            onDismiss = viewModel::dismissSignIn,
         )
     }
 }
@@ -161,6 +171,7 @@ private fun MainScreen(
                         onCurrencySelected = viewModel::setCurrency,
                         onAccountSelected = viewModel::setAccount,
                         onSyncNow = { viewModel.syncNow() },
+                        onSignIn = viewModel::requestSignIn,
                     )
                     1 -> AddScreen(
                         dashboard = dashboard,
@@ -182,7 +193,7 @@ private fun MainScreen(
                         settings = settings,
                         syncStatus = syncStatus,
                         onSyncNow = { viewModel.syncNow() },
-                        onSignInAgain = viewModel::signOutForReauth,
+                        onSignIn = viewModel::requestSignIn,
                         onEraseLocalData = viewModel::disconnectAndErase,
                     )
                 }

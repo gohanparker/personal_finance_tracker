@@ -26,4 +26,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         viewModel.onAppForeground()
     }
+
+    override fun onPause() {
+        super.onPause()
+        viewModel.onAppBackground()
+    }
 }

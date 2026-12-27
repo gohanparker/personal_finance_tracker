@@ -45,6 +45,8 @@ class FinanceRepository(private val db: AppDatabase) {
             )
         }
 
+    suspend fun hasLocalData(): Boolean = dao.localRowCount() > 0
+
     suspend fun addPendingTransaction(item: PendingTransactionEntity) {
         dao.upsertPendingTransaction(item)
     }

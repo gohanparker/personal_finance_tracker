@@ -44,12 +44,14 @@ class SyncManager(
 
     private suspend fun performSync(): SyncOutcome {
         val settings = settingsRepo.current()
-        if (settings.serverUrl.isBlank() || settings.token.isBlank()) {
+        if (settings.serverUrl.isBlank()) {
             return SyncOutcome.NotConfigured("Connect to the desktop app first.")
         }
+        if (settings.token.isBlank()) {
+            return SyncOutcome.AuthRequired("Sign in to resume syncing with the desktop.")
+        }
         if (settings.tokenExpiresAt <= System.currentTimeMillis()) {
-            settingsRepo.clearToken()
-            return authExpired("Your session expired. Enter your PIN to reconnect.")
+            return authExpired("Your session expired. Sign in to reconnect.")
         }
         _status.update { it.copy(syncing = true) }
         try {
@@ -113,7 +115,7 @@ class SyncManager(
             repository.applySnapshot(snapshot)
             val now = System.currentTimeMillis()
             settingsRepo.updateAfterSync(now, snapshot.defaultCurrency, snapshot.householdId)
-            _status.value = SyncStatus(syncing = false, lastError = null, lastSuccessAt = now)
+            _status.update { it.copy(syncing = false, lastError = null, lastSuccessAt = now) }
             return SyncOutcome.Success
         } catch (exc: ApiException) {
             if (exc.statusCode == 401) {

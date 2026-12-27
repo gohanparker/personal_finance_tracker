@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.personalfinance.tracker.core.DashboardCalculator
 import com.personalfinance.tracker.core.DashboardData
 import com.personalfinance.tracker.core.ImportRecord
+import com.personalfinance.tracker.core.SessionPolicy
 import com.personalfinance.tracker.core.Transaction
 import com.personalfinance.tracker.core.Validation
 import com.personalfinance.tracker.data.AppSettings
@@ -37,6 +38,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
+private const val FOREGROUND_SYNC_INTERVAL_MS = 60_000L
+
 sealed interface Gate {
     data object Loading : Gate
     data class Onboarding(
@@ -48,6 +51,13 @@ sealed interface Gate {
     data object Main : Gate
 }
 
+data class SignInOverlayState(
+    val visible: Boolean = false,
+    val prefillUrl: String = "",
+    val busy: Boolean = false,
+    val error: String? = null,
+)
+
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val settingsRepo = ServiceLocator.settings(appContext)
@@ -58,6 +68,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _gate = MutableStateFlow<Gate>(Gate.Loading)
     val gate: StateFlow<Gate> = _gate.asStateFlow()
+
+    private val _signInOverlay = MutableStateFlow(SignInOverlayState())
+    val signInOverlay: StateFlow<SignInOverlayState> = _signInOverlay.asStateFlow()
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
@@ -119,55 +132,88 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private var followUpJob: Job? = null
+    private var foregroundLoopJob: Job? = null
+    private var appInForeground = false
     private var lastSyncAttemptAt = 0L
 
     init {
         viewModelScope.launch {
             val current = settingsRepo.current()
             val now = System.currentTimeMillis()
-            when {
-                current.hasValidSession(now) -> {
-                    _gate.value = Gate.Main
-                    runSync(userInitiated = false)
+            val keepLocalView = SessionPolicy.keepLocalView(
+                serverUrl = current.serverUrl,
+                hasValidSession = current.hasValidSession(now),
+                lastSyncAt = current.lastSyncAt,
+                hasLocalData = repository.hasLocalData(),
+            )
+            if (keepLocalView) {
+                _gate.value = Gate.Main
+                when {
+                    current.hasValidSession(now) -> runSync(userInitiated = false)
+                    current.token.isNotBlank() -> settingsRepo.clearToken()
                 }
-                current.serverUrl.isNotBlank() && current.token.isNotBlank() -> {
-                    settingsRepo.clearToken()
-                    _gate.value = Gate.Onboarding(
-                        prefillUrl = current.serverUrl,
-                        notice = "Your session expired. Enter your PIN to reconnect.",
-                    )
-                }
-                current.serverUrl.isNotBlank() -> {
-                    _gate.value = Gate.Onboarding(prefillUrl = current.serverUrl)
-                }
-                else -> _gate.value = Gate.Onboarding()
-            }
-        }
-
-        viewModelScope.launch {
-            settingsRepo.settings.collect { current ->
-                val gateValue = _gate.value
-                if (gateValue is Gate.Main && current.serverUrl.isNotBlank() && current.token.isBlank()) {
-                    followUpJob?.cancel()
-                    _gate.value = Gate.Onboarding(
-                        prefillUrl = current.serverUrl,
-                        notice = "Your session expired. Enter your PIN to reconnect.",
-                    )
+            } else {
+                when {
+                    current.serverUrl.isNotBlank() && current.token.isNotBlank() -> {
+                        settingsRepo.clearToken()
+                        _gate.value = Gate.Onboarding(
+                            prefillUrl = current.serverUrl,
+                            notice = "Your session expired. Enter your PIN to reconnect.",
+                        )
+                    }
+                    current.serverUrl.isNotBlank() -> {
+                        _gate.value = Gate.Onboarding(prefillUrl = current.serverUrl)
+                    }
+                    else -> _gate.value = Gate.Onboarding()
                 }
             }
         }
     }
 
     fun onAppForeground() {
-        if (_gate.value !is Gate.Main) return
-        val now = System.currentTimeMillis()
-        if (now - lastSyncAttemptAt < 5_000) return
-        lastSyncAttemptAt = now
-        syncNow(userInitiated = false)
+        appInForeground = true
+        startForegroundLoop()
+        viewModelScope.launch {
+            if (_gate.value !is Gate.Main) return@launch
+            val current = settingsRepo.current()
+            if (!current.hasValidSession()) return@launch
+            val now = System.currentTimeMillis()
+            if (now - lastSyncAttemptAt < 5_000) return@launch
+            lastSyncAttemptAt = now
+            runSync(userInitiated = false)
+        }
+    }
+
+    fun onAppBackground() {
+        appInForeground = false
+        foregroundLoopJob?.cancel()
+        foregroundLoopJob = null
+    }
+
+    private fun startForegroundLoop() {
+        if (foregroundLoopJob?.isActive == true) return
+        foregroundLoopJob = viewModelScope.launch {
+            while (appInForeground) {
+                delay(FOREGROUND_SYNC_INTERVAL_MS)
+                if (!appInForeground || _gate.value !is Gate.Main) continue
+                val current = settingsRepo.current()
+                if (!current.hasValidSession()) continue
+                runSync(userInitiated = false)
+            }
+        }
     }
 
     fun syncNow(userInitiated: Boolean = true) {
-        viewModelScope.launch { runSync(userInitiated) }
+        viewModelScope.launch {
+            if (userInitiated) {
+                val current = settingsRepo.current()
+                if (!current.hasValidSession()) {
+                    if (_gate.value is Gate.Main) requestSignIn()
+                    return@launch
+                }
+            }
+            runSync(userInitiated)
+        }
     }
 
     private suspend fun runSync(userInitiated: Boolean) {
@@ -188,14 +234,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
             is SyncOutcome.AuthRequired -> {
                 val current = settingsRepo.current()
-                _gate.value = Gate.Onboarding(prefillUrl = current.serverUrl, notice = outcome.message)
+                if (canKeepCachedView(current)) {
+                    if (userInitiated) emitMessage(outcome.message)
+                } else {
+                    _gate.value = Gate.Onboarding(prefillUrl = current.serverUrl, notice = outcome.message)
+                }
             }
             is SyncOutcome.Failed -> {
                 if (userInitiated) emitMessage(outcome.message)
             }
             is SyncOutcome.NotConfigured -> {
                 val current = settingsRepo.current()
-                if (current.serverUrl.isNotBlank()) {
+                if (canKeepCachedView(current)) {
+                    if (userInitiated) emitMessage("Sign in to sync with the desktop.")
+                } else if (current.serverUrl.isNotBlank()) {
                     _gate.value = Gate.Onboarding(
                         prefillUrl = current.serverUrl,
                         notice = "Enter your PIN to reconnect.",
@@ -205,6 +257,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun canKeepCachedView(current: AppSettings): Boolean =
+        SessionPolicy.keepLocalView(
+            serverUrl = current.serverUrl,
+            hasValidSession = current.hasValidSession(),
+            lastSyncAt = current.lastSyncAt,
+            hasLocalData = repository.hasLocalData(),
+        )
+
     private fun scheduleFollowUpSync() {
         if (followUpJob?.isActive == true) return
         followUpJob = viewModelScope.launch {
@@ -213,8 +273,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (_gate.value !is Gate.Main) return@launch
                 val outcome = syncManager.sync()
                 if (outcome is SyncOutcome.AuthRequired) {
-                    val current = settingsRepo.current()
-                    _gate.value = Gate.Onboarding(prefillUrl = current.serverUrl, notice = outcome.message)
+                    handleSyncOutcome(outcome, userInitiated = false)
                     return@launch
                 }
                 val stillWaiting = outcome is SyncOutcome.Success &&
@@ -266,25 +325,74 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun signOutForReauth() {
+    fun requestSignIn() {
         viewModelScope.launch {
-            followUpJob?.cancel()
             val current = settingsRepo.current()
-            _gate.value = Gate.Onboarding(
+            _signInOverlay.value = SignInOverlayState(
+                visible = true,
                 prefillUrl = current.serverUrl,
-                notice = "Enter your PIN to reconnect.",
             )
-            settingsRepo.clearToken()
+        }
+    }
+
+    fun dismissSignIn() {
+        if (_signInOverlay.value.busy) return
+        _signInOverlay.value = SignInOverlayState()
+    }
+
+    fun signInOverCached(rawUrl: String, pin: String) {
+        viewModelScope.launch {
+            val url = Validation.normalizeServerUrl(rawUrl)
+            if (url == null) {
+                _signInOverlay.value = _signInOverlay.value.copy(
+                    busy = false,
+                    error = "Enter a valid server address, like http://100.64.0.10:8502",
+                )
+                return@launch
+            }
+            if (pin.isBlank()) {
+                _signInOverlay.value = _signInOverlay.value.copy(busy = false, error = "Enter your PIN.")
+                return@launch
+            }
+            _signInOverlay.value = _signInOverlay.value.copy(prefillUrl = url, busy = true, error = null)
+            try {
+                val result = withContext(Dispatchers.IO) { api.login(url, pin) }
+                settingsRepo.saveSession(
+                    serverUrl = url,
+                    token = result.token,
+                    expiresAt = result.expiresAt,
+                    householdId = result.householdId,
+                    defaultCurrency = result.defaultCurrency.ifBlank { "AUD" },
+                )
+                _signInOverlay.value = SignInOverlayState()
+                if (_gate.value !is Gate.Main) _gate.value = Gate.Main
+                emitMessage("Signed in. Syncing now…")
+                runSync(userInitiated = false)
+            } catch (exc: ApiException) {
+                val message = when (exc.statusCode) {
+                    401 -> "Incorrect PIN. Try again."
+                    429 -> "Too many incorrect attempts. Wait a few minutes and try again."
+                    else -> exc.message ?: "Could not connect to the desktop app."
+                }
+                _signInOverlay.value = _signInOverlay.value.copy(busy = false, error = message)
+            } catch (exc: Exception) {
+                _signInOverlay.value = _signInOverlay.value.copy(
+                    busy = false,
+                    error = "Could not connect to the desktop app.",
+                )
+            }
         }
     }
 
     fun disconnectAndErase() {
         viewModelScope.launch {
             followUpJob?.cancel()
+            _signInOverlay.value = SignInOverlayState()
             SyncScheduler.cancelAll(appContext)
             syncManager.clearLocalData()
             _selectedCurrency.value = ""
             _selectedAccount.value = null
+            _lastUsedAccount.value = ""
             SyncScheduler.schedulePeriodic(appContext)
             _gate.value = Gate.Onboarding()
         }
@@ -328,6 +436,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val currentSettings = settingsRepo.current()
+            val canSyncNow = currentSettings.hasValidSession()
             val currency = dashboard.value?.currency?.takeIf { it.isNotBlank() }
                 ?: _selectedCurrency.value.takeIf { it.isNotBlank() }
                 ?: currentSettings.defaultCurrency.ifBlank { "AUD" }
@@ -347,10 +456,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             )
             repository.addPendingTransaction(entity)
             _lastUsedAccount.value = account.trim()
-            emitMessage("Saved on phone. Syncing to desktop…")
+            emitMessage(
+                if (canSyncNow) "Saved on phone. Syncing to desktop…"
+                else "Saved on phone. Sign in to sync to the desktop.",
+            )
             SyncScheduler.syncSoon(appContext)
             runSync(userInitiated = false)
-            scheduleFollowUpSync()
+            if (canSyncNow) scheduleFollowUpSync()
         }
     }
 
@@ -370,6 +482,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _uploading.value = true
             try {
                 val stored = withContext(Dispatchers.IO) { uploadStore.copyFromUri(uri) }
+                val currentSettings = settingsRepo.current()
+                val canSyncNow = currentSettings.hasValidSession()
                 val entity = PendingUploadEntity(
                     id = UUID.randomUUID().toString(),
                     accountId = accountId,
@@ -382,10 +496,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 repository.addPendingUpload(entity)
                 _lastUsedAccount.value = account.trim()
-                emitMessage("Statement saved on phone. Syncing to desktop…")
+                emitMessage(
+                    if (canSyncNow) "Statement saved on phone. Syncing to desktop…"
+                    else "Statement saved on phone. Sign in to sync to the desktop.",
+                )
                 SyncScheduler.syncSoon(appContext)
                 runSync(userInitiated = false)
-                scheduleFollowUpSync()
+                if (canSyncNow) scheduleFollowUpSync()
             } catch (exc: UploadException) {
                 emitMessage(exc.message ?: "Could not read that file.")
             } catch (exc: Exception) {

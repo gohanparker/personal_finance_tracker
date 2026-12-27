@@ -116,22 +116,23 @@ Or copy `app-debug.apk` to the phone (for example via USB storage or a file tran
 
 ## Using the app
 
-On first launch, enter the desktop API address and PIN. After that the app opens straight into its local data, even when the laptop is off.
+On first launch, enter the desktop API address and PIN. After that the app opens straight into its full local copy — transactions, imports, accounts/currencies, pending changes and queued uploads — even when the laptop is off or the session needs renewing.
 
 | Tab | What it does |
 | --- | --- |
-| **Dashboard** | Local totals for the chosen currency/account filters: income, expenses, net, transaction count, a 12-month cash-flow bar chart, top spending categories with shares, and the 50 most recent transactions. Pending, sent, and failed phone entries appear here with status pills. A sync card shows the last sync time and lets you tap **Sync**. |
+| **Dashboard** | Local totals for the chosen currency/account filters: income, expenses, net, transaction count, a 12-month cash-flow bar chart, top spending categories with shares, and the 50 most recent transactions. Pending, sent, and failed phone entries appear here with status pills. A sync card shows the last sync time and sync/sign-in state, with **Sync** or **Sign in**. |
 | **Add** | Offline-first expense/income entry with amount, description, account suggestions, date picker, optional category and counterparty. Entries are saved to the phone immediately and queued for the desktop. The queue is listed below the form with cancel/discard actions. |
 | **Upload** | Pick a CSV or PDF statement from the phone, choose an account, and save it to the app's private pending uploads. Files are sent to the desktop `accounts\<account>\` folder when reachable. The tab also lists waiting/failed uploads and the 15 most recent desktop imports with status. |
-| **Settings** | Shows the server URL, household, session expiry, last sync, error details, **Sync now**, **Sign in again**, and **Disconnect & erase local data** (with confirmation). |
+| **Settings** | Shows the server URL, household, session expiry, last sync, error details, **Sync now**, **Sign in** / **Sign in again** (opens a sign-in dialog over cached data), and **Disconnect & erase local data** (with confirmation). |
 
 Behavior details:
 
+- **Whole ledger on the phone:** every successful sync replaces the on-device Room snapshot with a full copy of transactions, imports, and accounts/currencies. Dashboard, Add, Upload, and Settings all read from the phone, so the full app works with no connection. A failed or skipped sync never clears or replaces the last synced snapshot.
 - **Offline-first:** adding a transaction or picking a statement works with no connection; changes wait in the phone's queue.
 - **Watcher latency:** after a transaction or upload is accepted by the desktop API, the watcher imports it within about 10 seconds. The app automatically runs follow-up syncs (at roughly 11, 22, and 33 seconds) so the confirmed rows replace the pending ones without manual refreshing.
-- **Background sync:** WorkManager runs a periodic sync about every 15 minutes while online, plus an immediate one-off sync when you queue something. Opening or resuming the app also triggers a sync (throttled to once per 5 seconds).
+- **Periodic sync:** WorkManager runs a background sync about every 15 minutes while online, plus an immediate one-off sync when you queue something. While the app is open and in the foreground it also syncs every 60 seconds. Opening or resuming the app triggers a sync (throttled to once per 5 seconds), and **Sync** runs one immediately.
 - **Failed items:** if the desktop rejects an entry or statement (validation error, unsupported file, too large), the item is marked failed with the reason and is not retried automatically. Discard it or fix the issue and add it again. Network outages leave items queued for the next sync.
-- **Session expiry:** if the token expires or the desktop returns 401, the app clears the token, keeps all local data, and returns to the sign-in screen. Sign in again with the PIN.
+- **Session expiry / no sync:** if the token expires, the desktop returns 401, or the desktop is unreachable, the app keeps showing the last synced copy and your queued changes. It clears an expired token and shows a **Sign in** prompt on the Dashboard and Settings. Signing in opens a dialog over the cached data (desktop URL and PIN) without erasing anything; queued entries sync after sign-in. Onboarding only appears on a fresh install or after **Disconnect & erase local data**.
 - **Erase local data:** removes the phone's Room database, pending changes, and copied statement files. The desktop tracker and its `local_data` are never modified by this action.
 
 ## How sync and offline mode work
@@ -150,7 +151,7 @@ Phone (Room DB)                         Laptop (local_data)
 1. Each sync first pushes queued transactions (`POST /api/transactions`, JSON). The app sends the pending row's UUID as `transaction_id`; the API validates it (or generates one when omitted), writes an atomic JSON entry to `local_data/manual_entries/<uuid>.json`, and returns `202`. Re-sending the same ID replaces that entry, and the watcher upserts the row idempotently.
 2. It then pushes queued uploads (`POST /api/upload`, multipart) to a temporary folder outside `accounts`, validates extension/account/size, and atomically moves the file into `accounts\<account>\` with collision-safe naming (`statement_1.csv`). The watcher's existing SHA-256 dedupe handles identical contents.
 3. The watcher drains `manual_entries`: valid entries are upserted into DuckDB as `source_system = 'mobile_manual'` with idempotent `transaction_id` replacement (delete + insert), then the file is removed. Invalid entries are quarantined as `*.json.invalid` (or `*.json.<n>.invalid`) and counted in the run summary. Category rules run after the drain, so blank categories are filled by the desktop rules and recategorized if rules change later.
-4. Finally the app calls `GET /api/sync`, which builds a full snapshot from `v_transactions` and `inbox_files` (scoped to the household), replaces its local snapshot tables, deletes pending items whose IDs are now in the snapshot (the phone-sent UUID and the snapshot transaction match), and updates the last-sync time.
+4. Finally the app calls `GET /api/sync`, which builds a full snapshot from `v_transactions` and `inbox_files` (scoped to the household), replaces its local snapshot tables in one Room transaction, deletes pending items whose IDs are now in the snapshot (the phone-sent UUID and the snapshot transaction match), and updates the last-sync time. If any earlier step fails, the existing on-device snapshot is left untouched so the latest synced version stays available.
 
 DuckDB still has a single writer: the watcher. The API only reads DuckDB for `/api/sync` and never writes to it; phone writes go through the same file-queue mechanism as drag-and-drop statements.
 
@@ -182,7 +183,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8502/api/sync -Headers $headers
 
 - Data stays on the phone and the laptop. There is no cloud dependency, analytics, or third-party service.
 - The app's manifest sets `allowBackup="false"` and allows cleartext traffic so it can talk to the local/Tailscale API. Use Tailscale or a trusted home network; never expose port `8502` to the internet.
-- The PIN is never stored on the phone. The session token is stored in app-private DataStore. The API stores only SHA-256 hashes of active tokens with their expiry in `local_data/mobile_sessions.json` (mode `0600`); signing out, changing the PIN, or disconnecting clears sessions.
+- The PIN is never stored on the phone. The session token is stored in app-private DataStore and replaced on each sign-in. The API stores only SHA-256 hashes of active tokens with their expiry in `local_data/mobile_sessions.json` (mode `0600`); signing out, changing the PIN, or disconnecting clears sessions.
 - Statement files picked on the phone are copied into app-private storage (`filesDir/pending_uploads`) and deleted after the desktop accepts them (or when you discard/erase). The desktop copy lives in `local_data/accounts` and is covered by your normal `local_data` backups.
 - Anyone with access to the laptop's `local_data` folder can read the PIN file and data; protect the laptop account and back up `local_data` appropriately.
 
@@ -209,5 +210,6 @@ Invoke-RestMethod -Uri http://127.0.0.1:8502/api/sync -Headers $headers
 | Entry shows "Failed" | The desktop API rejected it (for example an invalid amount or unsupported file). Read the reason shown under the item, discard it, and re-add with corrected details. |
 | Upload shows "Waiting to upload" after being accepted | The API accepted the file and it is waiting in the desktop `accounts` folder for the watcher; follow-up syncs will show the import in "Recent desktop imports". |
 | Upload failed with "Only CSV and PDF statements are supported" | The file name must end in `.csv` or `.pdf`; re-pick the correct file. Files over 25 MB are rejected. |
-| Session expired banner | The token lifetime elapsed (30 days), the PIN changed, or the token was revoked; enter the PIN. Local data remains available until you sign back in. |
+| Session expired banner | The token lifetime elapsed (30 days), the PIN changed, or the token was revoked. The app stays on your cached data; tap **Sign in**, enter the PIN, and syncing resumes without erasing anything. |
+| App shows cached data without syncing | The desktop is off/unreachable, the session expired, or the phone is offline. Check the Dashboard sync card for the reason. The latest synced copy stays usable; sync resumes automatically when reachable or after signing in. |
 | Watcher stopped importing | Run the stop script (`stop-local.ps1` / `stop-local.sh`) then the start script, and check the API log (on Linux/macOS `local_data/logs/api.log`). Invalid manual entries are quarantined next to the queue as `*.json.invalid`. |
