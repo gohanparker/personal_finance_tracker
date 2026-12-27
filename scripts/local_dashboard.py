@@ -15,6 +15,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.date_presets import DATE_PRESETS, preset_range
 from scripts.local_accounts import Account, AccountError, AccountStore
+from scripts.local_ingestion import (
+    ACCOUNTS_DIR_NAME,
+    account_folders_path,
+    add_account_folder,
+    load_account_folders,
+)
 
 
 DEFAULT_DATA_DIR = REPO_ROOT / "local_data"
@@ -29,6 +35,7 @@ CREATE_PIN_KEY = "finance_create_pin"
 CREATE_CONFIRM_KEY = "finance_create_confirm"
 LOGIN_USERNAME_KEY = "finance_login_username"
 LOGIN_PIN_KEY = "finance_login_pin"
+ACCOUNT_NAME_KEY = "finance_account_name"
 
 
 st.set_page_config(page_title="Personal Finance", page_icon="💰", layout="wide")
@@ -264,7 +271,9 @@ if isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 2:
     dates = pd.to_datetime(filtered["transaction_date"], errors="coerce").dt.date
     filtered = filtered[(dates >= start_date) & (dates <= end_date)]
 
-overview_tab, transactions_tab, imports_tab = st.tabs(["Overview", "Transactions", "Imports"])
+overview_tab, transactions_tab, imports_tab, accounts_tab = st.tabs(
+    ["Overview", "Transactions", "Imports", "Accounts"]
+)
 
 with overview_tab:
     income = filtered.loc[filtered["transaction_type"] == "income", "amount"].sum()
@@ -309,4 +318,53 @@ with imports_tab:
     col2.metric("Needs review", review_count)
     col3.metric("Duplicates skipped", duplicate_count)
     st.dataframe(imports, hide_index=True)
+
+with accounts_tab:
+    st.subheader("Add account")
+    st.caption(
+        "Adding an account creates its folder under local_data/accounts and records it in "
+        "account_folders.json. Names become lowercase account IDs, for example "
+        "Amex Platinum becomes amex_platinum."
+    )
+    with st.form("add_account"):
+        new_account_name = st.text_input(
+            "Account name",
+            max_chars=80,
+            placeholder="e.g. Amex Platinum",
+            key=ACCOUNT_NAME_KEY,
+        )
+        add_account_clicked = st.form_submit_button("Add account", type="primary")
+    if add_account_clicked:
+        try:
+            folder_name, newly_added = add_account_folder(
+                new_account_name,
+                accounts_dir=DATA_DIR / ACCOUNTS_DIR_NAME,
+                skeleton_path=account_folders_path(),
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            folder_path = DATA_DIR / ACCOUNTS_DIR_NAME / folder_name
+            if newly_added:
+                st.success(f"Added account **{folder_name}**. Drop statements into {folder_path}.")
+            else:
+                st.info(f"Account **{folder_name}** is already listed. Folder: {folder_path}")
+
+    st.subheader("Account folders")
+    try:
+        tracked_accounts = load_account_folders(account_folders_path())
+    except ValueError as exc:
+        tracked_accounts = ()
+        st.warning(str(exc))
+    if tracked_accounts:
+        st.dataframe(
+            pd.DataFrame({"Account folder": list(tracked_accounts)}),
+            hide_index=True,
+        )
+    else:
+        st.info("No account folders are listed yet. Add an account above.")
+    st.caption(
+        f"Folders are created under {DATA_DIR / ACCOUNTS_DIR_NAME} and listed in "
+        f"{account_folders_path()}."
+    )
 

@@ -32,7 +32,21 @@ ACCOUNTS_DIR_NAME = "accounts"
 LEGACY_INBOX_DIR_NAME = "Inbox"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ACCOUNT_FOLDERS_PATH = REPO_ROOT / "account_folders.json"
+ACCOUNT_FOLDERS_ENV = "FINANCE_ACCOUNT_FOLDERS_FILE"
 ACCOUNT_FOLDER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]*$")
+ACCOUNT_SLUG_MAX = 40
+
+
+def slugify(value: str, max_length: int = ACCOUNT_SLUG_MAX) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+    return slug[:max_length].strip("_")
+
+
+def account_folders_path() -> Path:
+    override = os.environ.get(ACCOUNT_FOLDERS_ENV, "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return DEFAULT_ACCOUNT_FOLDERS_PATH
 
 
 def _validated_account_folder_name(value: object) -> str:
@@ -53,7 +67,7 @@ def _validated_account_folder_name(value: object) -> str:
 
 def load_account_folders(path: Path | None = None) -> tuple[str, ...]:
     """Load the tracked skeleton listing account folders to create under the data directory."""
-    skeleton_path = path if path is not None else DEFAULT_ACCOUNT_FOLDERS_PATH
+    skeleton_path = path if path is not None else account_folders_path()
     try:
         data = json.loads(skeleton_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -85,6 +99,38 @@ def ensure_account_folders(accounts_dir: Path, folders: Iterable[str]) -> None:
         if target.exists() and not target.is_dir():
             raise ValueError(f"Account folder path exists but is not a directory: {target}")
         target.mkdir(parents=True, exist_ok=True)
+
+
+def _write_account_folders(path: Path, folders: Iterable[str]) -> None:
+    payload = json.dumps({"folders": list(folders)}, indent=2) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{os.urandom(4).hex()}.tmp")
+    try:
+        temp.write_text(payload, encoding="utf-8")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def add_account_folder(
+    raw_name: str,
+    *,
+    accounts_dir: Path,
+    skeleton_path: Path | None = None,
+) -> tuple[str, bool]:
+    """Add an account folder to the skeleton and create it; returns (folder, newly_added)."""
+    folder = slugify(raw_name)
+    if not folder:
+        raise ValueError("Account name must include at least one letter or number.")
+    path = skeleton_path if skeleton_path is not None else account_folders_path()
+    folders = list(load_account_folders(path))
+    added = folder.casefold() not in {name.casefold() for name in folders}
+    ensure_account_folders(accounts_dir, (folder,))
+    if added:
+        folders.append(folder)
+        folders.sort(key=str.casefold)
+        _write_account_folders(path, folders)
+    return folder, added
 
 
 def ensure_accounts_directory(data_dir: Path) -> Path:
@@ -1143,8 +1189,9 @@ def main() -> int:
     parser.add_argument(
         "--account-folders",
         type=Path,
-        default=DEFAULT_ACCOUNT_FOLDERS_PATH,
-        help="JSON skeleton listing account folders to create under the data directory",
+        default=None,
+        help="JSON skeleton listing account folders to create under the data directory "
+        "(default: account_folders.json)",
     )
     args = parser.parse_args()
 

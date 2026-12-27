@@ -18,7 +18,7 @@ local_data/                  Private local data (gitignored)
   mobile_sessions.json       Hashed 30-day app sessions (survive desktop restarts)
 ```
 
-Only the folder-name skeleton `account_folders.json` is tracked in Git. Setup, the watcher, and the phone API create any missing folders listed there under `local_data/accounts/` and never delete or overwrite existing folders or files. The folders and statements themselves stay inside the gitignored `local_data/` folder.
+Only the folder-name skeleton `account_folders.json` is tracked in Git. Adding an account in the dashboard's **Accounts** tab creates its folder under `local_data/accounts/` and records it in `account_folders.json`. Setup, the watcher, and the phone API also create any missing folders listed there and never delete or overwrite existing folders or files. The folders and statements themselves stay inside the gitignored `local_data/` folder.
 
 A lightweight Python process recursively reconciles `accounts` with DuckDB every 10 seconds. The first folder below `accounts` becomes the stable account ID: for example, `accounts/Amex Platinum/statement.pdf` produces `account_id = amex_platinum`. Imported files stay in their account folder. Adding or changing a file updates its transactions, and deleting it removes its transactions. Unsupported or ambiguous files also remain in `accounts` and appear as `Needs Review` on the dashboard. A Streamlit dashboard is available only on your computer at `http://127.0.0.1:8501`. Its sidebar filters by account, currency, and transaction dates, with quick rolling ranges **Last week** (7 days), **Last month** (30 days), and **Last quarter** (90 days) ending today, plus **All dates** and a custom date picker. The same quick ranges are available on the Android dashboard.
 
@@ -71,7 +71,7 @@ On home Wi-Fi the Android app finds the desktop automatically over UDP port `850
 ## Daily use
 
 1. Download a bank statement as CSV when possible, or as a text-based PDF.
-2. Use the account folder under `local_data/accounts`. The folders in `account_folders.json` are created for you; to add another account, add its folder name to `account_folders.json` and restart, or create a new folder under `local_data/accounts`.
+2. Use the account folder under `local_data/accounts`. To add another account, open the dashboard's **Accounts** tab and enter its name; the folder is created and recorded in `account_folders.json`. You can also add a folder name to `account_folders.json` directly and restart, or create a folder under `local_data/accounts`.
 3. Drag the file into its account folder, such as `local_data/accounts/amex_credit_card`.
 4. Wait about 10 seconds.
 5. Check the dashboard's Imports tab. Keep the file in its account folder while you want its transactions included.
@@ -80,7 +80,7 @@ CSV is the most reliable format because banks provide explicit columns. Australi
 
 ## Account folders and currency
 
-The tracked `account_folders.json` file lists the default account folders (`amex_credit_card`, `commbank_netsaver`, `commbank_smartaccess`, and `up`). Folder names may contain letters, numbers, spaces, underscores, or hyphens. Any missing folder in the list is recreated the next time setup, the watcher, or the phone API starts; remove a name from the list if you do not want it recreated. Existing folders and statements are never deleted or overwritten.
+The tracked `account_folders.json` file lists the account folders. Add accounts from the dashboard's **Accounts** tab: enter a name such as `Amex Platinum`, and the dashboard converts it to the account ID `amex_platinum`, creates `local_data/accounts/amex_platinum/`, and writes it to `account_folders.json`. Existing entries are not duplicated. Folder names may contain letters, numbers, spaces, underscores, or hyphens. Any missing folder in the list is recreated the next time setup, the watcher, or the phone API starts; remove a name from the list if you do not want it recreated. Existing folders and statements are never deleted or overwritten.
 
 The first subfolder name under `accounts` is normalized into the account ID. Spaces, punctuation, and repeated separators become underscores, so `Amex Platinum` becomes `amex_platinum`. Files placed directly in `accounts` are marked `Needs Review` with `missing_account_folder`. The folder-derived account ID overrides any account column inside a CSV so every file in a folder belongs to the same account.
 

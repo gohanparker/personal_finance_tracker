@@ -27,10 +27,10 @@ from flask import Flask, Response, g, jsonify, request
 from scripts.local_accounts import AccountError, AccountStore
 from scripts.local_ingestion import (
     ACCOUNTS_DIR_NAME,
-    DEFAULT_ACCOUNT_FOLDERS_PATH,
     ensure_account_folders,
     ensure_accounts_directory,
     load_account_folders,
+    slugify,
 )
 
 
@@ -47,7 +47,6 @@ WHITESPACE_PATTERN = re.compile(r"\s+")
 DATE_MIN = date(1970, 1, 1)
 DATE_MAX = date(2100, 12, 31)
 MAX_AMOUNT = Decimal("1000000000")
-ACCOUNT_SLUG_MAX = 40
 CATEGORY_SLUG_MAX = 60
 ALLOWED_UPLOAD_EXTENSIONS = (".csv", ".pdf")
 
@@ -58,11 +57,6 @@ def _utc_now() -> datetime:
 
 def _now_iso() -> str:
     return _utc_now().isoformat()
-
-
-def slugify(value: str, max_length: int = ACCOUNT_SLUG_MAX) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
-    return slug[:max_length].strip("_")
 
 
 # ---------------------------------------------------------------------------
@@ -979,8 +973,9 @@ def main() -> int:
     parser.add_argument(
         "--account-folders",
         type=Path,
-        default=DEFAULT_ACCOUNT_FOLDERS_PATH,
-        help="JSON skeleton listing account folders to create under the data directory",
+        default=None,
+        help="JSON skeleton listing account folders to create under the data directory "
+        "(default: account_folders.json)",
     )
     args = parser.parse_args()
 

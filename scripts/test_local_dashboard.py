@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -10,11 +11,20 @@ from streamlit.testing.v1 import AppTest
 
 from scripts.date_presets import DATE_PRESETS, preset_range
 from scripts.local_accounts import ACCOUNT_FILE_NAME, AccountStore
-from scripts.local_ingestion import LocalIngestionPipeline, LocalSettings
+from scripts.local_ingestion import (
+    ACCOUNT_FOLDERS_ENV,
+    LocalIngestionPipeline,
+    LocalSettings,
+)
 
 
 DASHBOARD = Path(__file__).resolve().parent / "local_dashboard.py"
 DATE_RANGE_KEY = "finance_date_range"
+AUTH_INPUT_LABELS = {"Username", "PIN", "Confirm PIN"}
+
+
+def auth_inputs(app: AppTest) -> list:
+    return [widget for widget in app.text_input if widget.label in AUTH_INPUT_LABELS]
 
 
 class LocalDashboardAuthTests(unittest.TestCase):
@@ -63,15 +73,17 @@ class LocalDashboardAuthTests(unittest.TestCase):
         self.assertTrue((self.data_dir / ACCOUNT_FILE_NAME).exists())
         self.assertEqual("Overview", app.tabs[0].label)
         # The login/create form must be gone once signed in (not just below the dashboard).
-        self.assertEqual(0, len(app.subheader))
-        self.assertEqual(0, len(app.text_input))
+        self.assertFalse(
+            any(item.value in {"Create your account", "Log in"} for item in app.subheader)
+        )
+        self.assertEqual(0, len(auth_inputs(app)))
         self.assertFalse(any(button.label in {"Create account", "Log in"} for button in app.button))
         self.assertTrue(any("Signed in as" in item.value for item in app.caption))
         self.assertTrue(any(button.label == "Log out" for button in app.sidebar.button))
 
         app.sidebar.button[0].click().run()
         self.assertEqual("Log in", app.subheader[0].value)
-        self.assertEqual(2, len(app.text_input))
+        self.assertEqual(2, len(auth_inputs(app)))
         self.assertEqual(0, len(app.tabs))
         self.assertTrue(any("Welcome back" in item.value for item in app.markdown))
 
@@ -84,8 +96,10 @@ class LocalDashboardAuthTests(unittest.TestCase):
         app.text_input[1].input("2468")
         app.button[0].click().run()
         self.assertEqual("Overview", app.tabs[0].label)
-        self.assertEqual(0, len(app.subheader))
-        self.assertEqual(0, len(app.text_input))
+        self.assertFalse(
+            any(item.value in {"Create your account", "Log in"} for item in app.subheader)
+        )
+        self.assertEqual(0, len(auth_inputs(app)))
 
     def test_new_browser_session_requires_login(self):
         store = AccountStore(self.data_dir, iterations=1_000)
@@ -93,7 +107,7 @@ class LocalDashboardAuthTests(unittest.TestCase):
 
         app = self.new_app()
         self.assertEqual("Log in", app.subheader[0].value)
-        self.assertEqual(2, len(app.text_input))
+        self.assertEqual(2, len(auth_inputs(app)))
         self.assertEqual(0, len(app.tabs))
 
         app.text_input[0].input("someone")
@@ -105,8 +119,10 @@ class LocalDashboardAuthTests(unittest.TestCase):
         app.text_input[1].input("2468")
         app.button[0].click().run()
         self.assertEqual("Overview", app.tabs[0].label)
-        self.assertEqual(0, len(app.subheader))
-        self.assertEqual(0, len(app.text_input))
+        self.assertFalse(
+            any(item.value in {"Create your account", "Log in"} for item in app.subheader)
+        )
+        self.assertEqual(0, len(auth_inputs(app)))
 
 
 class DatePresetTests(unittest.TestCase):
@@ -238,6 +254,86 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
             self.sidebar_date_input().value,
         )
         self.assertEqual("4", self.metrics()["Transactions"])
+
+
+class LocalDashboardAccountsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name) / "finance"
+        self.skeleton_path = Path(self.temp_dir.name) / "account_folders.json"
+        self.skeleton_path.write_text(
+            json.dumps({"folders": ["amex_credit_card", "up"]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self._previous_data_dir = os.environ.get("FINANCE_DATA_DIR")
+        self._previous_skeleton = os.environ.get(ACCOUNT_FOLDERS_ENV)
+        os.environ["FINANCE_DATA_DIR"] = str(self.data_dir)
+        os.environ[ACCOUNT_FOLDERS_ENV] = str(self.skeleton_path)
+        LocalIngestionPipeline(
+            LocalSettings(
+                data_dir=self.data_dir,
+                account_folders=("amex_credit_card", "up"),
+            )
+        ).run_once()
+        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+
+        self.app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
+        self.app.run()
+        self.app.text_input[0].input("alex")
+        self.app.text_input[1].input("2468")
+        self.app.button[0].click().run()
+        self.assertEqual(0, len(self.app.exception))
+
+    def tearDown(self):
+        if self._previous_data_dir is None:
+            os.environ.pop("FINANCE_DATA_DIR", None)
+        else:
+            os.environ["FINANCE_DATA_DIR"] = self._previous_data_dir
+        if self._previous_skeleton is None:
+            os.environ.pop(ACCOUNT_FOLDERS_ENV, None)
+        else:
+            os.environ[ACCOUNT_FOLDERS_ENV] = self._previous_skeleton
+        self.temp_dir.cleanup()
+
+    def account_input(self):
+        matches = [widget for widget in self.app.text_input if widget.label == "Account name"]
+        self.assertEqual(1, len(matches))
+        return matches[0]
+
+    def click_add(self) -> None:
+        matches = [button for button in self.app.button if button.label == "Add account"]
+        self.assertEqual(1, len(matches))
+        matches[0].click().run()
+        self.assertEqual(0, len(self.app.exception))
+
+    def test_accounts_tab_adds_folder_and_updates_skeleton(self):
+        self.assertIn("Accounts", [tab.label for tab in self.app.tabs])
+        self.account_input().input("Everyday Savings")
+        self.click_add()
+
+        self.assertTrue((self.data_dir / "accounts" / "everyday_savings").is_dir())
+        payload = json.loads(self.skeleton_path.read_text(encoding="utf-8"))
+        self.assertEqual(["amex_credit_card", "everyday_savings", "up"], payload["folders"])
+        self.assertTrue(any("everyday_savings" in item.value for item in self.app.success))
+
+        self.account_input().input("Everyday  Savings")
+        self.click_add()
+        self.assertTrue(any("already listed" in item.value for item in self.app.info))
+        self.assertEqual(
+            ["amex_credit_card", "everyday_savings", "up"],
+            json.loads(self.skeleton_path.read_text(encoding="utf-8"))["folders"],
+        )
+
+    def test_invalid_account_name_shows_error_and_keeps_skeleton(self):
+        self.account_input().input("!!!")
+        self.click_add()
+        self.assertTrue(
+            any("at least one letter or number" in item.value for item in self.app.error)
+        )
+        self.assertEqual(
+            ["amex_credit_card", "up"],
+            json.loads(self.skeleton_path.read_text(encoding="utf-8"))["folders"],
+        )
 
 
 if __name__ == "__main__":

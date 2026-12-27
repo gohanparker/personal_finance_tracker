@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,9 +9,12 @@ from pathlib import Path
 import duckdb
 
 from scripts.local_ingestion import (
+    ACCOUNT_FOLDERS_ENV,
     DEFAULT_ACCOUNT_FOLDERS_PATH,
     LocalIngestionPipeline,
     LocalSettings,
+    account_folders_path,
+    add_account_folder,
     ensure_account_folders,
     load_account_folders,
 )
@@ -455,6 +459,61 @@ class AccountFolderSkeletonTests(unittest.TestCase):
 
         self.assertGreater(len(folders), 0)
         self.assertEqual(len(folders), len({name.casefold() for name in folders}))
+
+    def test_account_folders_path_honours_environment_override(self):
+        with tempfile.TemporaryDirectory() as temp:
+            custom = Path(temp) / "custom.json"
+            previous = os.environ.get(ACCOUNT_FOLDERS_ENV)
+            os.environ[ACCOUNT_FOLDERS_ENV] = str(custom)
+            try:
+                self.assertEqual(custom.resolve(), account_folders_path())
+            finally:
+                if previous is None:
+                    os.environ.pop(ACCOUNT_FOLDERS_ENV, None)
+                else:
+                    os.environ[ACCOUNT_FOLDERS_ENV] = previous
+
+    def test_add_account_folder_updates_skeleton_and_creates_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            skeleton = root / "account_folders.json"
+            skeleton.write_text('{"folders": ["up", "amex_credit_card"]}\n', encoding="utf-8")
+            accounts_dir = root / "local_data" / "accounts"
+            existing = accounts_dir / "amex_credit_card" / "keep.pdf"
+            existing.parent.mkdir(parents=True)
+            existing.write_text("keep", encoding="utf-8")
+
+            folder, added = add_account_folder(
+                "Everyday Savings",
+                accounts_dir=accounts_dir,
+                skeleton_path=skeleton,
+            )
+
+            self.assertEqual("everyday_savings", folder)
+            self.assertTrue(added)
+            self.assertTrue((accounts_dir / "everyday_savings").is_dir())
+            self.assertEqual("keep", existing.read_text(encoding="utf-8"))
+            payload = json.loads(skeleton.read_text(encoding="utf-8"))
+            self.assertEqual(
+                ["amex_credit_card", "everyday_savings", "up"],
+                payload["folders"],
+            )
+
+            folder_again, added_again = add_account_folder(
+                "Everyday  Savings",
+                accounts_dir=accounts_dir,
+                skeleton_path=skeleton,
+            )
+
+            self.assertEqual("everyday_savings", folder_again)
+            self.assertFalse(added_again)
+            self.assertEqual(
+                payload,
+                json.loads(skeleton.read_text(encoding="utf-8")),
+            )
+
+            with self.assertRaises(ValueError):
+                add_account_folder("!!!", accounts_dir=accounts_dir, skeleton_path=skeleton)
 
     def test_local_settings_creates_skeleton_folders_and_keeps_existing_files(self):
         with tempfile.TemporaryDirectory() as temp:
