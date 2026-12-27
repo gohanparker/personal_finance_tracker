@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import duckdb
 
@@ -30,6 +30,61 @@ logger = logging.getLogger("finance-local-ingestion")
 
 ACCOUNTS_DIR_NAME = "accounts"
 LEGACY_INBOX_DIR_NAME = "Inbox"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_ACCOUNT_FOLDERS_PATH = REPO_ROOT / "account_folders.json"
+ACCOUNT_FOLDER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]*$")
+
+
+def _validated_account_folder_name(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Account folder names must be strings.")
+    name = value.strip()
+    if (
+        not name
+        or not ACCOUNT_FOLDER_NAME_PATTERN.fullmatch(name)
+        or name.endswith(".")
+    ):
+        raise ValueError(
+            f"Invalid account folder name {value!r}. Use letters, numbers, "
+            "spaces, underscores, or hyphens."
+        )
+    return name
+
+
+def load_account_folders(path: Path | None = None) -> tuple[str, ...]:
+    """Load the tracked skeleton listing account folders to create under the data directory."""
+    skeleton_path = path if path is not None else DEFAULT_ACCOUNT_FOLDERS_PATH
+    try:
+        data = json.loads(skeleton_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(f"Account folder skeleton not found: {skeleton_path}") from None
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Account folder skeleton is not valid JSON: {skeleton_path} ({exc.msg})"
+        ) from None
+    if not isinstance(data, dict) or not isinstance(data.get("folders"), list):
+        raise ValueError('Account folder skeleton must contain a "folders" list.')
+    folders: list[str] = []
+    seen: set[str] = set()
+    for entry in data["folders"]:
+        name = _validated_account_folder_name(entry)
+        key = name.casefold()
+        if key in seen:
+            raise ValueError(f"Duplicate account folder name in skeleton: {name!r}")
+        seen.add(key)
+        folders.append(name)
+    return tuple(folders)
+
+
+def ensure_account_folders(accounts_dir: Path, folders: Iterable[str]) -> None:
+    """Create missing account folders; existing folders and files are left untouched."""
+    accounts_dir.mkdir(parents=True, exist_ok=True)
+    for entry in folders:
+        name = _validated_account_folder_name(entry)
+        target = accounts_dir / name
+        if target.exists() and not target.is_dir():
+            raise ValueError(f"Account folder path exists but is not a directory: {target}")
+        target.mkdir(parents=True, exist_ok=True)
 
 
 def ensure_accounts_directory(data_dir: Path) -> Path:
@@ -66,6 +121,7 @@ class LocalSettings:
     household_id: str = "home"
     default_currency: str = "AUD"
     max_file_size_mb: int = 25
+    account_folders: tuple[str, ...] = ()
 
     @property
     def accounts_dir(self) -> Path:
@@ -92,7 +148,8 @@ class LocalSettings:
         return self.data_dir / "manual_entries"
 
     def ensure_directories(self) -> None:
-        ensure_accounts_directory(self.data_dir)
+        accounts_dir = ensure_accounts_directory(self.data_dir)
+        ensure_account_folders(accounts_dir, self.account_folders)
         for directory in (
             self.data_dir,
             self.processed_dir,
@@ -1073,7 +1130,7 @@ def _mime_type(path: Path) -> str:
 
 
 def _default_data_dir() -> Path:
-    return Path(__file__).resolve().parents[1] / "local_data"
+    return REPO_ROOT / "local_data"
 
 
 def main() -> int:
@@ -1083,13 +1140,24 @@ def main() -> int:
     parser.add_argument("--currency", default="AUD")
     parser.add_argument("--interval", type=int, default=10)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument(
+        "--account-folders",
+        type=Path,
+        default=DEFAULT_ACCOUNT_FOLDERS_PATH,
+        help="JSON skeleton listing account folders to create under the data directory",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        account_folders = load_account_folders(args.account_folders)
+    except ValueError as exc:
+        parser.error(str(exc))
     settings = LocalSettings(
         data_dir=args.data_dir.resolve(),
         household_id=args.household_id.strip().lower(),
         default_currency=args.currency.strip().upper(),
+        account_folders=account_folders,
     )
     pipeline = LocalIngestionPipeline(settings)
 

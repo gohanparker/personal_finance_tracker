@@ -7,7 +7,13 @@ from pathlib import Path
 
 import duckdb
 
-from scripts.local_ingestion import LocalIngestionPipeline, LocalSettings
+from scripts.local_ingestion import (
+    DEFAULT_ACCOUNT_FOLDERS_PATH,
+    LocalIngestionPipeline,
+    LocalSettings,
+    ensure_account_folders,
+    load_account_folders,
+)
 
 
 VALID_CSV = (
@@ -441,6 +447,62 @@ class LocalIngestionTests(unittest.TestCase):
                 "SELECT category_id FROM v_transactions"
             ).fetchone()[0]
             self.assertEqual("groceries", category_id)
+
+
+class AccountFolderSkeletonTests(unittest.TestCase):
+    def test_default_skeleton_is_valid(self):
+        folders = load_account_folders(DEFAULT_ACCOUNT_FOLDERS_PATH)
+
+        self.assertGreater(len(folders), 0)
+        self.assertEqual(len(folders), len({name.casefold() for name in folders}))
+
+    def test_local_settings_creates_skeleton_folders_and_keeps_existing_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data_dir = Path(temp) / "finance"
+            existing = data_dir / "accounts" / "up" / "statement.csv"
+            existing.parent.mkdir(parents=True)
+            existing.write_text("keep me", encoding="utf-8")
+            extra = data_dir / "accounts" / "manual_account"
+            extra.mkdir()
+
+            LocalSettings(
+                data_dir=data_dir,
+                account_folders=("amex_credit_card", "up"),
+            ).ensure_directories()
+
+            self.assertTrue((data_dir / "accounts" / "amex_credit_card").is_dir())
+            self.assertEqual("keep me", existing.read_text(encoding="utf-8"))
+            self.assertTrue(extra.is_dir())
+
+    def test_load_account_folders_rejects_invalid_skeletons(self):
+        invalid = (
+            '{"folders": ["../escape"]}',
+            '{"folders": [".hidden"]}',
+            '{"folders": ["amex", "AMEX"]}',
+            '{"folders": [""]}',
+            '{"folders": [42]}',
+            '{"folders": "amex"}',
+            "[]",
+            "not json",
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            for index, content in enumerate(invalid):
+                path = Path(temp) / f"skeleton-{index}.json"
+                path.write_text(content, encoding="utf-8")
+                with self.subTest(content=content):
+                    with self.assertRaises(ValueError):
+                        load_account_folders(path)
+            with self.assertRaises(ValueError):
+                load_account_folders(Path(temp) / "missing.json")
+
+    def test_ensure_account_folders_rejects_existing_file_with_folder_name(self):
+        with tempfile.TemporaryDirectory() as temp:
+            accounts_dir = Path(temp) / "accounts"
+            accounts_dir.mkdir()
+            (accounts_dir / "up").write_text("not a folder", encoding="utf-8")
+
+            with self.assertRaises(ValueError):
+                ensure_account_folders(accounts_dir, ("up",))
 
 
 if __name__ == "__main__":

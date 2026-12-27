@@ -441,6 +441,24 @@ class MobileApiSyncTests(MobileApiTestCase):
         self.assertEqual("AUD", payload["default_currency"])
         self.assertEqual("home", payload["household_id"])
 
+    def test_sync_includes_skeleton_account_folders(self):
+        app = create_app(
+            self.data_dir,
+            max_upload_mb=2,
+            account_folders=("amex_credit_card", "up"),
+        )
+        client = app.test_client()
+        token = self.login(client=client).get_json()["token"]
+
+        payload = client.get(
+            "/api/sync", headers={"Authorization": f"Bearer {token}"}
+        ).get_json()
+
+        self.assertTrue((self.data_dir / "accounts" / "amex_credit_card").is_dir())
+        self.assertTrue((self.data_dir / "accounts" / "up").is_dir())
+        self.assertIn("amex_credit_card", payload["accounts"])
+        self.assertIn("up", payload["accounts"])
+
     def test_create_app_migrates_legacy_inbox_folder(self):
         with tempfile.TemporaryDirectory() as temp:
             data_dir = Path(temp) / "finance"

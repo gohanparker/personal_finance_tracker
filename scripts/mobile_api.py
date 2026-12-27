@@ -19,13 +19,19 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import duckdb
 from flask import Flask, Response, g, jsonify, request
 
 from scripts.local_accounts import AccountError, AccountStore
-from scripts.local_ingestion import ACCOUNTS_DIR_NAME, ensure_accounts_directory
+from scripts.local_ingestion import (
+    ACCOUNTS_DIR_NAME,
+    DEFAULT_ACCOUNT_FOLDERS_PATH,
+    ensure_account_folders,
+    ensure_accounts_directory,
+    load_account_folders,
+)
 
 
 logger = logging.getLogger("finance-mobile-api")
@@ -636,6 +642,7 @@ def create_app(
     household_id: str = "home",
     default_currency: str = "AUD",
     max_upload_mb: int = 25,
+    account_folders: Sequence[str] = (),
     token_ttl_seconds: int = 30 * 24 * 3600,
     max_login_failures: int = 8,
     login_failure_window_seconds: int = 300,
@@ -653,6 +660,7 @@ def create_app(
     account_store = AccountStore(data_dir)
 
     accounts_dir = ensure_accounts_directory(data_dir)
+    ensure_account_folders(accounts_dir, account_folders)
     manual_entries_dir = data_dir / "manual_entries"
     upload_tmp_dir = data_dir / ".upload_tmp"
     for directory in (data_dir, accounts_dir, manual_entries_dir, upload_tmp_dir):
@@ -968,16 +976,24 @@ def main() -> int:
     parser.add_argument("--household-id", default="home")
     parser.add_argument("--currency", default="AUD")
     parser.add_argument("--max-upload-mb", type=int, default=25)
+    parser.add_argument(
+        "--account-folders",
+        type=Path,
+        default=DEFAULT_ACCOUNT_FOLDERS_PATH,
+        help="JSON skeleton listing account folders to create under the data directory",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     data_dir = args.data_dir.resolve()
     try:
+        account_folders = load_account_folders(args.account_folders)
         app = create_app(
             data_dir,
             household_id=args.household_id,
             default_currency=args.currency,
             max_upload_mb=args.max_upload_mb,
+            account_folders=account_folders,
         )
     except ValueError as exc:
         parser.error(str(exc))
