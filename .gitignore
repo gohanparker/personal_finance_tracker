@@ -9,6 +9,7 @@ __pycache__/
 ingestion_placeholder.tmp
 .venv-local/
 local_data/
+amex_statements/
 
 # Android app
 android/.gradle/

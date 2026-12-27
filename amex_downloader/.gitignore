@@ -1,0 +1,5 @@
+credentials.json
+recipe.json
+*.tmp
+__pycache__/
+.venv/
