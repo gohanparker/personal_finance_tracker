@@ -59,11 +59,17 @@ class LocalDashboardAuthTests(unittest.TestCase):
         app.button[0].click().run()
         self.assertTrue((self.data_dir / ACCOUNT_FILE_NAME).exists())
         self.assertEqual("Overview", app.tabs[0].label)
+        # The login/create form must be gone once signed in (not just below the dashboard).
+        self.assertEqual(0, len(app.subheader))
+        self.assertEqual(0, len(app.text_input))
+        self.assertFalse(any(button.label in {"Create account", "Log in"} for button in app.button))
         self.assertTrue(any("Signed in as" in item.value for item in app.caption))
         self.assertTrue(any(button.label == "Log out" for button in app.sidebar.button))
 
         app.sidebar.button[0].click().run()
         self.assertEqual("Log in", app.subheader[0].value)
+        self.assertEqual(2, len(app.text_input))
+        self.assertEqual(0, len(app.tabs))
         self.assertTrue(any("Welcome back" in item.value for item in app.markdown))
 
         app.text_input[0].input("alex")
@@ -75,6 +81,8 @@ class LocalDashboardAuthTests(unittest.TestCase):
         app.text_input[1].input("2468")
         app.button[0].click().run()
         self.assertEqual("Overview", app.tabs[0].label)
+        self.assertEqual(0, len(app.subheader))
+        self.assertEqual(0, len(app.text_input))
 
     def test_new_browser_session_requires_login(self):
         store = AccountStore(self.data_dir, iterations=1_000)
@@ -83,6 +91,7 @@ class LocalDashboardAuthTests(unittest.TestCase):
         app = self.new_app()
         self.assertEqual("Log in", app.subheader[0].value)
         self.assertEqual(2, len(app.text_input))
+        self.assertEqual(0, len(app.tabs))
 
         app.text_input[0].input("someone")
         app.text_input[1].input("2468")
@@ -93,6 +102,8 @@ class LocalDashboardAuthTests(unittest.TestCase):
         app.text_input[1].input("2468")
         app.button[0].click().run()
         self.assertEqual("Overview", app.tabs[0].label)
+        self.assertEqual(0, len(app.subheader))
+        self.assertEqual(0, len(app.text_input))
 
 
 if __name__ == "__main__":

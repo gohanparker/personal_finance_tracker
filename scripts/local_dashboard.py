@@ -19,6 +19,12 @@ DEFAULT_DATA_DIR = REPO_ROOT / "local_data"
 DATA_DIR = Path(os.getenv("FINANCE_DATA_DIR", str(DEFAULT_DATA_DIR))).resolve()
 DATABASE_PATH = DATA_DIR / "finance.duckdb"
 AUTH_SESSION_KEY = "finance_authenticated_fingerprint"
+AUTH_ERROR_KEY = "finance_auth_error"
+CREATE_USERNAME_KEY = "finance_create_username"
+CREATE_PIN_KEY = "finance_create_pin"
+CREATE_CONFIRM_KEY = "finance_create_confirm"
+LOGIN_USERNAME_KEY = "finance_login_username"
+LOGIN_PIN_KEY = "finance_login_pin"
 
 
 st.set_page_config(page_title="Personal Finance", page_icon="💰", layout="wide")
@@ -36,8 +42,54 @@ def _signed_in_account(store: AccountStore) -> Account | None:
     return None
 
 
+def _clear_auth_form_state() -> None:
+    for key in (
+        AUTH_ERROR_KEY,
+        CREATE_USERNAME_KEY,
+        CREATE_PIN_KEY,
+        CREATE_CONFIRM_KEY,
+        LOGIN_USERNAME_KEY,
+        LOGIN_PIN_KEY,
+    ):
+        st.session_state.pop(key, None)
+
+
 def _remember_signed_in(account: Account) -> None:
     st.session_state[AUTH_SESSION_KEY] = account.fingerprint
+    _clear_auth_form_state()
+
+
+def _on_create_account() -> None:
+    store = AccountStore(DATA_DIR)
+    username = st.session_state.get(CREATE_USERNAME_KEY, "")
+    pin = st.session_state.get(CREATE_PIN_KEY, "")
+    confirm = st.session_state.get(CREATE_CONFIRM_KEY, "")
+    if pin != confirm:
+        st.session_state[AUTH_ERROR_KEY] = "The PINs don't match. Try again."
+        return
+    try:
+        account = store.create(username, pin)
+    except AccountError as exc:
+        st.session_state[AUTH_ERROR_KEY] = exc.message
+        return
+    _remember_signed_in(account)
+
+
+def _on_login() -> None:
+    store = AccountStore(DATA_DIR)
+    username = st.session_state.get(LOGIN_USERNAME_KEY, "")
+    pin = st.session_state.get(LOGIN_PIN_KEY, "")
+    if store.authenticate(username, pin):
+        account = store.load()
+        if account is not None:
+            _remember_signed_in(account)
+            return
+    st.session_state[AUTH_ERROR_KEY] = "Incorrect username or PIN."
+
+
+def _on_log_out() -> None:
+    st.session_state.pop(AUTH_SESSION_KEY, None)
+    _clear_auth_form_state()
 
 
 def _render_auth_gate(store: AccountStore) -> Account | None:
@@ -45,6 +97,7 @@ def _render_auth_gate(store: AccountStore) -> Account | None:
     if signed_in is not None:
         return signed_in
     current = store.load()
+    error = st.session_state.get(AUTH_ERROR_KEY)
 
     if current is None:
         st.subheader("Create your account")
@@ -53,21 +106,22 @@ def _render_auth_gate(store: AccountStore) -> Account | None:
             "in the Android app to sync this household's data with your phone."
         )
         with st.form("create_account"):
-            username = st.text_input("Username", max_chars=32, placeholder="e.g. alex")
-            pin = st.text_input("PIN (4 to 12 digits)", type="password", max_chars=12)
-            confirm = st.text_input("Confirm PIN", type="password", max_chars=12)
-            submitted = st.form_submit_button("Create account", type="primary")
-        if submitted:
-            if pin != confirm:
-                st.error("The PINs don't match. Try again.")
-            else:
-                try:
-                    account = store.create(username, pin)
-                except AccountError as exc:
-                    st.error(exc.message)
-                else:
-                    _remember_signed_in(account)
-                    return account
+            st.text_input(
+                "Username",
+                max_chars=32,
+                placeholder="e.g. alex",
+                key=CREATE_USERNAME_KEY,
+            )
+            st.text_input(
+                "PIN (4 to 12 digits)",
+                type="password",
+                max_chars=12,
+                key=CREATE_PIN_KEY,
+            )
+            st.text_input("Confirm PIN", type="password", max_chars=12, key=CREATE_CONFIRM_KEY)
+            st.form_submit_button("Create account", type="primary", on_click=_on_create_account)
+        if error:
+            st.error(error)
         st.caption(
             "Your existing transactions stay exactly as they are. The PIN is stored only "
             "as a salted PBKDF2 hash in local_data/account.json."
@@ -78,17 +132,11 @@ def _render_auth_gate(store: AccountStore) -> Account | None:
             f"Welcome back, **{current.username}**. Enter your username and PIN to open the dashboard."
         )
         with st.form("login"):
-            username = st.text_input("Username", max_chars=32)
-            pin = st.text_input("PIN", type="password", max_chars=12)
-            submitted = st.form_submit_button("Log in", type="primary")
-        if submitted:
-            if store.authenticate(username, pin):
-                account = store.load()
-                if account is not None:
-                    _remember_signed_in(account)
-                    return account
-            else:
-                st.error("Incorrect username or PIN.")
+            st.text_input("Username", max_chars=32, key=LOGIN_USERNAME_KEY)
+            st.text_input("PIN", type="password", max_chars=12, key=LOGIN_PIN_KEY)
+            st.form_submit_button("Log in", type="primary", on_click=_on_login)
+        if error:
+            st.error(error)
         st.caption(
             "Forgot your PIN? Delete local_data/account.json on the desktop and create a new "
             "account here; the Android app must then sign in again with the new account."
@@ -156,9 +204,7 @@ currencies = list(currencies or [])
 
 with st.sidebar:
     st.caption(f"Signed in as **{account.username}**")
-    if st.button("Log out"):
-        st.session_state.pop(AUTH_SESSION_KEY, None)
-        st.rerun()
+    st.button("Log out", on_click=_on_log_out)
     st.divider()
     st.header("Filters")
     selected_account = st.selectbox("Account", ["All", *accounts])
