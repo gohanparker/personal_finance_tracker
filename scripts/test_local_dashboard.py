@@ -3,15 +3,18 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
+from scripts.date_presets import DATE_PRESETS, preset_range
 from scripts.local_accounts import ACCOUNT_FILE_NAME, AccountStore
 from scripts.local_ingestion import LocalIngestionPipeline, LocalSettings
 
 
 DASHBOARD = Path(__file__).resolve().parent / "local_dashboard.py"
+DATE_RANGE_KEY = "finance_date_range"
 
 
 class LocalDashboardAuthTests(unittest.TestCase):
@@ -104,6 +107,137 @@ class LocalDashboardAuthTests(unittest.TestCase):
         self.assertEqual("Overview", app.tabs[0].label)
         self.assertEqual(0, len(app.subheader))
         self.assertEqual(0, len(app.text_input))
+
+
+class DatePresetTests(unittest.TestCase):
+    def test_preset_ranges_are_rolling_windows_ending_today(self):
+        today = date(2026, 12, 27)
+        self.assertEqual((date(2026, 12, 21), today), preset_range("last_week", today))
+        self.assertEqual((date(2026, 11, 28), today), preset_range("last_month", today))
+        self.assertEqual((date(2026, 9, 29), today), preset_range("last_quarter", today))
+        self.assertEqual(
+            ["Last week", "Last month", "Last quarter"],
+            [label for label, _ in DATE_PRESETS.values()],
+        )
+        for key in DATE_PRESETS:
+            start, end = preset_range(key)
+            self.assertEqual(date.today(), end)
+            self.assertLessEqual(start, end)
+
+    def test_unknown_preset_is_rejected(self):
+        with self.assertRaises(ValueError):
+            preset_range("last_year")
+
+
+class LocalDashboardDateFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name) / "finance"
+        self._previous_data_dir = os.environ.get("FINANCE_DATA_DIR")
+        os.environ["FINANCE_DATA_DIR"] = str(self.data_dir)
+        self.settings = LocalSettings(data_dir=self.data_dir)
+        self.pipeline = LocalIngestionPipeline(self.settings)
+        self.pipeline.run_once()
+        self.today = date.today()
+        rows = [
+            (self.today, "Coffee", "-5.50"),
+            (self.today - timedelta(days=10), "Lunch", "-12.00"),
+            (self.today - timedelta(days=45), "Groceries", "-30.00"),
+            (self.today - timedelta(days=120), "Salary", "2500.00"),
+        ]
+        csv_text = "Date,Description,Amount,Currency\n" + "\n".join(
+            f"{when.strftime('%d/%m/%Y')},{description},{amount},AUD"
+            for when, description, amount in rows
+        ) + "\n"
+        account_dir = self.settings.accounts_dir / "everyday"
+        account_dir.mkdir(parents=True, exist_ok=True)
+        (account_dir / "transactions.csv").write_text(csv_text, encoding="utf-8")
+        self.pipeline.run_once()
+        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+
+        self.app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
+        self.app.run()
+        self.app.text_input[0].input("alex")
+        self.app.text_input[1].input("2468")
+        self.app.button[0].click().run()
+        self.assertEqual(0, len(self.app.exception))
+
+    def tearDown(self):
+        if self._previous_data_dir is None:
+            os.environ.pop("FINANCE_DATA_DIR", None)
+        else:
+            os.environ["FINANCE_DATA_DIR"] = self._previous_data_dir
+        self.temp_dir.cleanup()
+
+    def metrics(self) -> dict[str, str]:
+        return {metric.label: metric.value for metric in self.app.metric}
+
+    def sidebar_date_input(self):
+        matches = [widget for widget in self.app.sidebar.date_input if widget.key == DATE_RANGE_KEY]
+        self.assertEqual(1, len(matches))
+        return matches[0]
+
+    def click_preset(self, key: str) -> None:
+        matches = [button for button in self.app.sidebar.button if button.key == f"date_preset_{key}"]
+        self.assertEqual(1, len(matches))
+        matches[0].click().run()
+        self.assertEqual(0, len(self.app.exception))
+
+    def test_quick_presets_update_date_range_and_metrics(self):
+        bounds = (self.today - timedelta(days=120), self.today)
+        self.assertEqual(bounds, self.sidebar_date_input().value)
+        metrics = self.metrics()
+        self.assertEqual("AUD 2,500.00", metrics["Income"])
+        self.assertEqual("AUD 47.50", metrics["Expenses"])
+        self.assertEqual("AUD 2,452.50", metrics["Net cash flow"])
+        self.assertEqual("4", metrics["Transactions"])
+
+        expected = {
+            "last_week": (6, "AUD 5.50", "AUD -5.50", "1"),
+            "last_month": (29, "AUD 17.50", "AUD -17.50", "2"),
+            "last_quarter": (89, "AUD 47.50", "AUD -47.50", "3"),
+        }
+        for key, (days_back, expenses, net, count) in expected.items():
+            self.click_preset(key)
+            self.assertEqual(
+                (self.today - timedelta(days=days_back), self.today),
+                self.sidebar_date_input().value,
+            )
+            metrics = self.metrics()
+            self.assertEqual("AUD 0.00", metrics["Income"])
+            self.assertEqual(expenses, metrics["Expenses"])
+            self.assertEqual(net, metrics["Net cash flow"])
+            self.assertEqual(count, metrics["Transactions"])
+
+        self.click_preset("all")
+        self.assertEqual(bounds, self.sidebar_date_input().value)
+        self.assertEqual("4", self.metrics()["Transactions"])
+
+    def test_custom_date_range_filters_transactions(self):
+        start = self.today - timedelta(days=50)
+        end = self.today - timedelta(days=5)
+        self.sidebar_date_input().set_value((start, end)).run()
+        self.assertEqual(0, len(self.app.exception))
+        self.assertEqual((start, end), self.sidebar_date_input().value)
+        metrics = self.metrics()
+        self.assertEqual("AUD 0.00", metrics["Income"])
+        self.assertEqual("AUD 42.00", metrics["Expenses"])
+        self.assertEqual("AUD -42.00", metrics["Net cash flow"])
+        self.assertEqual("2", metrics["Transactions"])
+
+        self.click_preset("last_week")
+        self.assertEqual(
+            (self.today - timedelta(days=6), self.today),
+            self.sidebar_date_input().value,
+        )
+        self.assertEqual("1", self.metrics()["Transactions"])
+
+        self.click_preset("all")
+        self.assertEqual(
+            (self.today - timedelta(days=120), self.today),
+            self.sidebar_date_input().value,
+        )
+        self.assertEqual("4", self.metrics()["Transactions"])
 
 
 if __name__ == "__main__":

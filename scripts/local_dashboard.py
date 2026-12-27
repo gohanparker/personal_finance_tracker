@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import date
 from pathlib import Path
 
 import duckdb
@@ -12,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.date_presets import DATE_PRESETS, preset_range
 from scripts.local_accounts import Account, AccountError, AccountStore
 
 
@@ -19,6 +21,8 @@ DEFAULT_DATA_DIR = REPO_ROOT / "local_data"
 DATA_DIR = Path(os.getenv("FINANCE_DATA_DIR", str(DEFAULT_DATA_DIR))).resolve()
 DATABASE_PATH = DATA_DIR / "finance.duckdb"
 AUTH_SESSION_KEY = "finance_authenticated_fingerprint"
+DATE_RANGE_KEY = "finance_date_range"
+DATE_BOUNDS_KEY = "finance_date_bounds"
 AUTH_ERROR_KEY = "finance_auth_error"
 CREATE_USERNAME_KEY = "finance_create_username"
 CREATE_PIN_KEY = "finance_create_pin"
@@ -90,6 +94,10 @@ def _on_login() -> None:
 def _on_log_out() -> None:
     st.session_state.pop(AUTH_SESSION_KEY, None)
     _clear_auth_form_state()
+
+
+def _apply_date_range(start: date, end: date) -> None:
+    st.session_state[DATE_RANGE_KEY] = (start, end)
 
 
 def _render_auth_gate(store: AccountStore) -> Account | None:
@@ -210,8 +218,35 @@ with st.sidebar:
     selected_account = st.selectbox("Account", ["All", *accounts])
     selected_currency = st.selectbox("Currency", currencies or ["AUD"])
     if min_date and max_date:
-        selected_dates = st.date_input(
-            "Transaction dates", value=(min_date, max_date), min_value=min_date, max_value=max_date
+        bounds = (min_date, max_date)
+        previous_bounds = st.session_state.get(DATE_BOUNDS_KEY)
+        current_range = st.session_state.get(DATE_RANGE_KEY)
+        if current_range is None or (
+            previous_bounds is not None and current_range == previous_bounds
+        ):
+            st.session_state[DATE_RANGE_KEY] = bounds
+        st.session_state[DATE_BOUNDS_KEY] = bounds
+        selected_dates = st.date_input("Transaction dates", key=DATE_RANGE_KEY)
+
+        st.caption("Quick ranges (rolling windows ending today)")
+        preset_columns = st.columns(2)
+        for index, key in enumerate(DATE_PRESETS):
+            label = DATE_PRESETS[key][0]
+            start, end = preset_range(key)
+            column = preset_columns[index % 2]
+            column.button(
+                label,
+                key=f"date_preset_{key}",
+                use_container_width=True,
+                on_click=_apply_date_range,
+                args=(start, end),
+            )
+        st.button(
+            "All dates",
+            key="date_preset_all",
+            use_container_width=True,
+            on_click=_apply_date_range,
+            args=bounds,
         )
     else:
         selected_dates = ()
@@ -224,9 +259,9 @@ if selected_currency:
     filtered = filtered[filtered["currency"] == selected_currency]
 if selected_account != "All":
     filtered = filtered[filtered["account_id"] == selected_account]
-if isinstance(selected_dates, tuple) and len(selected_dates) == 2:
-    start_date, end_date = selected_dates
-    dates = pd.to_datetime(filtered["transaction_date"]).dt.date
+if isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 2:
+    start_date, end_date = sorted(selected_dates)
+    dates = pd.to_datetime(filtered["transaction_date"], errors="coerce").dt.date
     filtered = filtered[(dates >= start_date) & (dates <= end_date)]
 
 overview_tab, transactions_tab, imports_tab = st.tabs(["Overview", "Transactions", "Imports"])

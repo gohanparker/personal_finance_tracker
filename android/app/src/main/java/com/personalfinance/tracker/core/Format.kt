@@ -142,11 +142,19 @@ object DateLabels {
 
     fun format(isoDate: String): String {
         return try {
-            val date = LocalDate.parse(isoDate)
-            "${date.dayOfMonth} ${MONTHS[date.monthValue - 1]} ${date.year}"
+            format(LocalDate.parse(isoDate))
         } catch (exc: Exception) {
             isoDate
         }
+    }
+
+    fun format(date: LocalDate): String =
+        "${date.dayOfMonth} ${MONTHS[date.monthValue - 1]} ${date.year}"
+
+    fun range(window: DateWindow): String {
+        val from = format(window.from)
+        val to = format(window.to)
+        return if (from == to) from else "$from – $to"
     }
 
     fun categoryLabel(categoryId: String): String =

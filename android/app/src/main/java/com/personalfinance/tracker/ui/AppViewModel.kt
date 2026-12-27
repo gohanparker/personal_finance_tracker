@@ -6,6 +6,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.personalfinance.tracker.core.DashboardCalculator
 import com.personalfinance.tracker.core.DashboardData
+import com.personalfinance.tracker.core.DateFilter
+import com.personalfinance.tracker.core.DateFilters
 import com.personalfinance.tracker.core.ImportRecord
 import com.personalfinance.tracker.core.SessionPolicy
 import com.personalfinance.tracker.core.Transaction
@@ -38,6 +40,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.LocalDate
 import java.util.UUID
 
 private const val FOREGROUND_SYNC_INTERVAL_MS = 60_000L
@@ -87,6 +90,13 @@ private data class AuthValidation(
     val manualAddress: Boolean = false,
 )
 
+private data class DashboardFilters(
+    val currency: String,
+    val account: String?,
+    val dateFilter: DateFilter,
+    val today: LocalDate,
+)
+
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val settingsRepo = ServiceLocator.settings(appContext)
@@ -110,6 +120,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _selectedAccount = MutableStateFlow<String?>(null)
     val selectedAccount: StateFlow<String?> = _selectedAccount.asStateFlow()
+
+    private val _dateFilter = MutableStateFlow<DateFilter>(DateFilter.All)
+    val dateFilter: StateFlow<DateFilter> = _dateFilter.asStateFlow()
+
+    private val _today = MutableStateFlow(LocalDate.now())
 
     private val _uploading = MutableStateFlow(false)
     val uploading: StateFlow<Boolean> = _uploading.asStateFlow()
@@ -137,8 +152,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val meta: StateFlow<SnapshotMeta> =
         repository.observeMeta().stateIn(viewModelScope, SharingStarted.Eagerly, SnapshotMeta())
 
-    private val filters = combine(_selectedCurrency, _selectedAccount) { currency, account ->
-        currency to account
+    private val filters = combine(
+        _selectedCurrency,
+        _selectedAccount,
+        _dateFilter,
+        _today,
+    ) { currency, account, dateFilter, today ->
+        DashboardFilters(
+            currency = currency,
+            account = account,
+            dateFilter = dateFilter,
+            today = today,
+        )
     }
 
     val dashboard: StateFlow<DashboardData?> = combine(
@@ -151,13 +176,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val pendingModels = pending.map { it.toModel() }
         val pendingIds = pendingModels.mapTo(HashSet()) { it.transactionId }
         val merged = pendingModels + cached.filter { it.transactionId !in pendingIds }
+        val dateWindow = DateFilters.resolve(filter.dateFilter, filter.today)
         DashboardCalculator.compute(
             allTransactions = merged,
-            preferredCurrency = filter.first,
-            preferredAccount = filter.second,
+            preferredCurrency = filter.currency,
+            preferredAccount = filter.account,
             defaultCurrency = settingsValue.defaultCurrency.ifBlank { "AUD" },
             extraAccounts = metaValue.accounts,
             extraCurrencies = metaValue.currencies,
+            dateFrom = dateWindow?.from,
+            dateTo = dateWindow?.to,
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
@@ -201,6 +229,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAppForeground() {
         appInForeground = true
+        _today.value = LocalDate.now()
         startForegroundLoop()
         viewModelScope.launch {
             if (_gate.value !is Gate.Main) return@launch
@@ -640,6 +669,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             syncManager.clearLocalData()
             _selectedCurrency.value = ""
             _selectedAccount.value = null
+            _dateFilter.value = DateFilter.All
+            _today.value = LocalDate.now()
             _lastUsedAccount.value = ""
             SyncScheduler.schedulePeriodic(appContext)
             _gate.value = Gate.Onboarding()
@@ -653,6 +684,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAccount(account: String?) {
         _selectedAccount.value = account?.takeIf { it.isNotBlank() }
+    }
+
+    fun setDateFilter(filter: DateFilter) {
+        _dateFilter.value = filter
     }
 
     fun queueTransaction(

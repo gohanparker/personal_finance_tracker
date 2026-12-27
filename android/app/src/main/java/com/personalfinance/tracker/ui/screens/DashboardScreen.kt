@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Lock
@@ -24,12 +27,18 @@ import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.TrendingDown
 import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.DateRangePicker
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -46,7 +55,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.personalfinance.tracker.core.DashboardData
+import com.personalfinance.tracker.core.DateFilter
+import com.personalfinance.tracker.core.DateFilters
 import com.personalfinance.tracker.core.DateLabels
+import com.personalfinance.tracker.core.DateRangePreset
 import com.personalfinance.tracker.core.Labels
 import com.personalfinance.tracker.core.MoneyFormat
 import com.personalfinance.tracker.core.MonthlyPoint
@@ -66,6 +78,7 @@ import com.personalfinance.tracker.ui.components.NoticeTone
 import com.personalfinance.tracker.ui.components.SectionHeader
 import com.personalfinance.tracker.ui.components.StatusPill
 import kotlinx.coroutines.delay
+import java.time.LocalDate
 import kotlin.math.roundToInt
 
 @Composable
@@ -75,12 +88,15 @@ fun DashboardScreen(
     syncStatus: SyncStatus,
     pendingTransactions: List<PendingTransactionEntity>,
     pendingUploads: List<PendingUploadEntity>,
+    dateFilter: DateFilter,
     onCurrencySelected: (String) -> Unit,
     onAccountSelected: (String?) -> Unit,
+    onDateFilterSelected: (DateFilter) -> Unit,
     onSyncNow: () -> Unit,
     onSignIn: () -> Unit,
 ) {
     var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+    var showCustomRangePicker by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(15_000)
@@ -143,23 +159,39 @@ fun DashboardScreen(
             item {
                 FiltersRow(
                     dashboard = dashboard,
+                    dateFilter = dateFilter,
                     onCurrencySelected = onCurrencySelected,
                     onAccountSelected = onAccountSelected,
+                    onDateFilterSelected = onDateFilterSelected,
+                    onCustomRangeClick = { showCustomRangePicker = true },
                 )
             }
             item {
                 MetricsGrid(dashboard = dashboard)
             }
             item {
-                MonthlyCard(dashboard = dashboard)
+                MonthlyCard(dashboard = dashboard, filterActive = dateFilter != DateFilter.All)
             }
             item {
                 CategoriesCard(dashboard = dashboard)
             }
             item {
-                RecentCard(dashboard = dashboard)
+                RecentCard(dashboard = dashboard, filterActive = dateFilter != DateFilter.All)
             }
         }
+    }
+
+    if (showCustomRangePicker) {
+        val initialWindow = DateFilters.resolve(dateFilter, LocalDate.now())
+        CustomDateRangeDialog(
+            initialFrom = initialWindow?.from,
+            initialTo = initialWindow?.to,
+            onDismiss = { showCustomRangePicker = false },
+            onConfirm = { from, to ->
+                onDateFilterSelected(DateFilter.Custom(from, to))
+                showCustomRangePicker = false
+            },
+        )
     }
 }
 
@@ -258,27 +290,113 @@ private fun SyncStatusCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FiltersRow(
     dashboard: DashboardData,
+    dateFilter: DateFilter,
     onCurrencySelected: (String) -> Unit,
     onAccountSelected: (String?) -> Unit,
+    onDateFilterSelected: (DateFilter) -> Unit,
+    onCustomRangeClick: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            DropdownFilterChip(
+                label = dashboard.currency,
+                options = dashboard.currencies.map { it to it },
+                onSelect = onCurrencySelected,
+            )
+            DropdownFilterChip(
+                label = dashboard.account?.let { Labels.account(it) } ?: "All accounts",
+                options = listOf("" to "All accounts") +
+                    dashboard.accounts.map { it to Labels.account(it) },
+                onSelect = { value -> onAccountSelected(value.ifBlank { null }) },
+            )
+        }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            FilterChip(
+                selected = dateFilter == DateFilter.All,
+                onClick = { onDateFilterSelected(DateFilter.All) },
+                label = { Text("All dates") },
+            )
+            DateRangePreset.entries.forEach { preset ->
+                FilterChip(
+                    selected = dateFilter == DateFilter.Preset(preset),
+                    onClick = { onDateFilterSelected(DateFilter.Preset(preset)) },
+                    label = { Text(preset.label) },
+                )
+            }
+            FilterChip(
+                selected = dateFilter is DateFilter.Custom,
+                onClick = onCustomRangeClick,
+                label = { Text("Custom range") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.CalendarMonth,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                },
+            )
+        }
+        val activeWindow = DateFilters.resolve(dateFilter, LocalDate.now())
+        if (activeWindow != null) {
+            Text(
+                text = "Showing ${DateLabels.range(activeWindow)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CustomDateRangeDialog(
+    initialFrom: LocalDate?,
+    initialTo: LocalDate?,
+    onDismiss: () -> Unit,
+    onConfirm: (LocalDate, LocalDate) -> Unit,
+) {
+    val state = rememberDateRangePickerState(
+        initialSelectedStartDateMillis = initialFrom?.let(DateFilters::toUtcMillis),
+        initialSelectedEndDateMillis = initialTo?.let(DateFilters::toUtcMillis),
+    )
+    DatePickerDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(
+                enabled = state.selectedStartDateMillis != null && state.selectedEndDateMillis != null,
+                onClick = {
+                    val start = state.selectedStartDateMillis
+                    val end = state.selectedEndDateMillis
+                    if (start != null && end != null) {
+                        onConfirm(DateFilters.fromUtcMillis(start), DateFilters.fromUtcMillis(end))
+                    }
+                },
+            ) {
+                Text("Apply")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
     ) {
-        DropdownFilterChip(
-            label = dashboard.currency,
-            options = dashboard.currencies.map { it to it },
-            onSelect = onCurrencySelected,
-        )
-        DropdownFilterChip(
-            label = dashboard.account?.let { Labels.account(it) } ?: "All accounts",
-            options = listOf("" to "All accounts") +
-                dashboard.accounts.map { it to Labels.account(it) },
-            onSelect = { value -> onAccountSelected(value.ifBlank { null }) },
+        DateRangePicker(
+            state = state,
+            modifier = Modifier.weight(1f),
+            showModeToggle = false,
         )
     }
 }
@@ -347,7 +465,7 @@ private fun MetricCard(
 }
 
 @Composable
-private fun MonthlyCard(dashboard: DashboardData) {
+private fun MonthlyCard(dashboard: DashboardData, filterActive: Boolean) {
     val financeColors = LocalFinanceColors.current
     FinanceCard {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -356,7 +474,13 @@ private fun MonthlyCard(dashboard: DashboardData) {
                 trailing = if (dashboard.monthly.isEmpty()) null else "${dashboard.monthly.size} month${if (dashboard.monthly.size == 1) "" else "s"}",
             )
             if (dashboard.monthly.isEmpty()) {
-                EmptyHint("No monthly activity yet. Add a transaction or upload a statement to get started.")
+                EmptyHint(
+                    if (filterActive) {
+                        "No monthly activity in this date range."
+                    } else {
+                        "No monthly activity yet. Add a transaction or upload a statement to get started."
+                    },
+                )
             } else {
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -506,7 +630,7 @@ private fun CategoriesCard(dashboard: DashboardData) {
 }
 
 @Composable
-private fun RecentCard(dashboard: DashboardData) {
+private fun RecentCard(dashboard: DashboardData, filterActive: Boolean) {
     FinanceCard {
         Column(modifier = Modifier.padding(16.dp)) {
             SectionHeader(
@@ -514,7 +638,13 @@ private fun RecentCard(dashboard: DashboardData) {
                 trailing = if (dashboard.recent.isEmpty()) null else "${dashboard.recent.size}",
             )
             if (dashboard.recent.isEmpty()) {
-                EmptyHint("No transactions yet. Add one on the Add tab or upload a statement from the Upload tab.")
+                EmptyHint(
+                    if (filterActive) {
+                        "No transactions in this date range."
+                    } else {
+                        "No transactions yet. Add one on the Add tab or upload a statement from the Upload tab."
+                    },
+                )
             } else {
                 dashboard.recent.forEachIndexed { index, tx ->
                     if (index > 0) {

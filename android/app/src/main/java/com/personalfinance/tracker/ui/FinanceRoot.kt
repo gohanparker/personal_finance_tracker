@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personalfinance.tracker.core.DashboardData
+import com.personalfinance.tracker.core.DateFilter
 import com.personalfinance.tracker.core.ImportRecord
 import com.personalfinance.tracker.data.AppSettings
 import com.personalfinance.tracker.data.SyncStatus
@@ -52,6 +53,7 @@ fun FinanceRoot(viewModel: AppViewModel) {
     val signInOverlay by viewModel.signInOverlay.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val dashboard by viewModel.dashboard.collectAsStateWithLifecycle()
+    val dateFilter by viewModel.dateFilter.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
     val pendingTransactions by viewModel.pendingTransactions.collectAsStateWithLifecycle()
     val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
@@ -77,6 +79,7 @@ fun FinanceRoot(viewModel: AppViewModel) {
         Gate.Main -> MainScreen(
             viewModel = viewModel,
             dashboard = dashboard,
+            dateFilter = dateFilter,
             settings = settings,
             syncStatus = syncStatus,
             pendingTransactions = pendingTransactions,
@@ -116,6 +119,7 @@ private data class TabSpec(val label: String, val icon: ImageVector)
 private fun MainScreen(
     viewModel: AppViewModel,
     dashboard: DashboardData?,
+    dateFilter: DateFilter,
     settings: AppSettings,
     syncStatus: SyncStatus,
     pendingTransactions: List<PendingTransactionEntity>,
@@ -170,8 +174,10 @@ private fun MainScreen(
                         syncStatus = syncStatus,
                         pendingTransactions = pendingTransactions,
                         pendingUploads = pendingUploads,
+                        dateFilter = dateFilter,
                         onCurrencySelected = viewModel::setCurrency,
                         onAccountSelected = viewModel::setAccount,
+                        onDateFilterSelected = viewModel::setDateFilter,
                         onSyncNow = { viewModel.syncNow() },
                         onSignIn = viewModel::requestSignIn,
                     )

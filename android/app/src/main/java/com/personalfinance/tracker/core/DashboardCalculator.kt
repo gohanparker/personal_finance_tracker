@@ -1,5 +1,6 @@
 package com.personalfinance.tracker.core
 
+import java.time.LocalDate
 import kotlin.math.round
 
 data class MonthlyPoint(
@@ -48,6 +49,8 @@ object DashboardCalculator {
         defaultCurrency: String,
         extraAccounts: List<String> = emptyList(),
         extraCurrencies: List<String> = emptyList(),
+        dateFrom: LocalDate? = null,
+        dateTo: LocalDate? = null,
     ): DashboardData {
         val fallbackCurrency = defaultCurrency.ifBlank { "AUD" }
         val currencies = (allTransactions.map { it.currency } + extraCurrencies + fallbackCurrency)
@@ -68,8 +71,11 @@ object DashboardCalculator {
             .sorted()
         val account = preferredAccount?.takeIf { it.isNotBlank() && accounts.contains(it) }
 
+        val dateWindow = DateFilters.window(dateFrom, dateTo)
         val filtered = allTransactions.filter {
-            it.currency == currency && (account == null || it.accountId == account)
+            it.currency == currency &&
+                (account == null || it.accountId == account) &&
+                DateFilters.matches(it.date, dateWindow)
         }
 
         var incomeRaw = 0.0

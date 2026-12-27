@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.time.LocalDate
 import java.util.Locale
 
 class FormatAndValidationTest {
@@ -152,6 +153,14 @@ class FormatAndValidationTest {
         assertEquals("5 Aug 2026", DateLabels.format("2026-08-05"))
         assertEquals("31 Dec 2026", DateLabels.format("2026-12-31"))
         assertEquals("not-a-date", DateLabels.format("not-a-date"))
+        assertEquals(
+            "21 Dec 2026 – 27 Dec 2026",
+            DateLabels.range(DateWindow(LocalDate.of(2026, 12, 21), LocalDate.of(2026, 12, 27))),
+        )
+        assertEquals(
+            "27 Dec 2026",
+            DateLabels.range(DateWindow(LocalDate.of(2026, 12, 27), LocalDate.of(2026, 12, 27))),
+        )
         assertEquals("Dining out", DateLabels.categoryLabel("dining_out"))
         assertEquals("Groceries", DateLabels.categoryLabel("groceries"))
     }

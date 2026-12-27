@@ -1,5 +1,6 @@
 package com.personalfinance.tracker.core
 
+import java.time.LocalDate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -228,6 +229,73 @@ class DashboardCalculatorTest {
         assertEquals("t04", result.recent.last().transactionId)
         // Pending rows are included in totals and counts.
         assertEquals(58, result.transactionCount)
+    }
+
+    @Test
+    fun dateRangeFiltersTotalsMonthlyCategoriesAndRecentInclusively() {
+        val transactions = listOf(
+            tx("old", "2026-11-01", 1000.0, "income", category = "salary"),
+            tx("edge-start", "2026-12-01", 50.0, "expense", category = "groceries"),
+            tx("middle", "2026-12-10", 20.0, "expense", category = "dining", account = "amex_platinum"),
+            tx("edge-end", "2026-12-21", 100.0, "income", category = "salary"),
+            tx("new", "2026-12-27", 30.0, "expense", category = "dining"),
+            tx("bad", "not-a-date", 999.0, "expense", category = "dining"),
+            tx("usd", "2026-12-10", 500.0, "expense", currency = "USD", category = "travel"),
+        )
+
+        val result = DashboardCalculator.compute(
+            allTransactions = transactions,
+            preferredCurrency = "AUD",
+            preferredAccount = null,
+            defaultCurrency = "AUD",
+            dateFrom = LocalDate.of(2026, 12, 1),
+            dateTo = LocalDate.of(2026, 12, 21),
+        )
+
+        assertEquals(100.0, result.income, 0.001)
+        assertEquals(70.0, result.expenses, 0.001)
+        assertEquals(30.0, result.net, 0.001)
+        assertEquals(3, result.transactionCount)
+        assertEquals(listOf("2026-12"), result.monthly.map { it.month })
+        assertEquals(100.0, result.monthly.first().income, 0.001)
+        assertEquals(70.0, result.monthly.first().expenses, 0.001)
+        assertEquals(3, result.monthly.first().count)
+        assertEquals(listOf("groceries", "dining"), result.categories.map { it.categoryId })
+        assertEquals(50.0, result.categories[0].amount, 0.001)
+        assertEquals(20.0, result.categories[1].amount, 0.001)
+        assertEquals(50.0 / 70.0, result.categories[0].share, 0.0001)
+        assertEquals(listOf("edge-end", "middle", "edge-start"), result.recent.map { it.transactionId })
+        // Currency and account option lists stay global while a date range is active.
+        assertEquals(listOf("AUD", "USD"), result.currencies)
+        assertEquals(listOf("amex_platinum", "everyday"), result.accounts)
+
+        // Reversed bounds are normalized to the same inclusive window.
+        val swapped = DashboardCalculator.compute(
+            allTransactions = transactions,
+            preferredCurrency = "AUD",
+            preferredAccount = null,
+            defaultCurrency = "AUD",
+            dateFrom = LocalDate.of(2026, 12, 21),
+            dateTo = LocalDate.of(2026, 12, 1),
+        )
+        assertEquals(result.transactionCount, swapped.transactionCount)
+        assertEquals(result.expenses, swapped.expenses, 0.001)
+        assertEquals(result.recent.map { it.transactionId }, swapped.recent.map { it.transactionId })
+
+        val empty = DashboardCalculator.compute(
+            allTransactions = transactions,
+            preferredCurrency = "AUD",
+            preferredAccount = null,
+            defaultCurrency = "AUD",
+            dateFrom = LocalDate.of(2027, 1, 1),
+            dateTo = LocalDate.of(2027, 1, 31),
+        )
+        assertEquals(0, empty.transactionCount)
+        assertEquals(0.0, empty.income, 0.001)
+        assertEquals(0.0, empty.expenses, 0.001)
+        assertTrue(empty.monthly.isEmpty())
+        assertTrue(empty.categories.isEmpty())
+        assertTrue(empty.recent.isEmpty())
     }
 
     @Test
