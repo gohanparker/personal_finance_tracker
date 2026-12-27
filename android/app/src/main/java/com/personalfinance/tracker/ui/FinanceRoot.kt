@@ -71,7 +71,8 @@ fun FinanceRoot(viewModel: AppViewModel) {
         Gate.Loading -> LoadingScreen()
         is Gate.Onboarding -> OnboardingScreen(
             state = gateValue,
-            onSignIn = viewModel::signIn,
+            onSubmit = viewModel::submitOnboarding,
+            onFindDesktop = viewModel::findDesktop,
         )
         Gate.Main -> MainScreen(
             viewModel = viewModel,
@@ -90,7 +91,8 @@ fun FinanceRoot(viewModel: AppViewModel) {
     if (signInOverlay.visible) {
         SignInDialog(
             state = signInOverlay,
-            onSignIn = viewModel::signInOverCached,
+            onSubmit = viewModel::submitSignInOverlay,
+            onFindDesktop = viewModel::findDesktop,
             onDismiss = viewModel::dismissSignIn,
         )
     }
@@ -194,6 +196,7 @@ private fun MainScreen(
                         syncStatus = syncStatus,
                         onSyncNow = { viewModel.syncNow() },
                         onSignIn = viewModel::requestSignIn,
+                        onUpdateServerUrl = viewModel::updateServerUrl,
                         onEraseLocalData = viewModel::disconnectAndErase,
                     )
                 }

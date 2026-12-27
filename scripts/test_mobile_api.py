@@ -2,14 +2,23 @@ from __future__ import annotations
 
 import io
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
 
 import duckdb
 
+from scripts.local_accounts import ACCOUNT_FILE_NAME, AccountStore
 from scripts.local_ingestion import LocalIngestionPipeline, LocalSettings
-from scripts.mobile_api import ACCESS_FILE_NAME, SESSIONS_FILE_NAME, create_app, resolve_pin, slugify
+from scripts.mobile_api import (
+    DISCOVERY_REQUEST,
+    DISCOVERY_SERVICE,
+    SESSIONS_FILE_NAME,
+    DiscoveryResponder,
+    create_app,
+    slugify,
+)
 
 
 VALID_CSV = (
@@ -25,17 +34,21 @@ class MobileApiTestCase(unittest.TestCase):
         self.data_dir = Path(self.temp_dir.name) / "finance"
         self.settings = LocalSettings(data_dir=self.data_dir)
         self.pipeline = LocalIngestionPipeline(self.settings)
-        self.app = create_app(self.data_dir, pin="2468", max_upload_mb=2)
+        self.store = AccountStore(self.data_dir, iterations=1_000)
+        self.store.create("alex", "2468")
+        self.app = create_app(self.data_dir, max_upload_mb=2)
         self.client = self.app.test_client()
 
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def login(self, pin="2468", client=None, **kwargs):
-        return (client or self.client).post("/api/login", json={"pin": pin}, **kwargs)
+    def login(self, pin="2468", client=None, username="alex", **kwargs):
+        return (client or self.client).post(
+            "/api/login", json={"username": username, "pin": pin}, **kwargs
+        )
 
-    def auth_headers(self, pin="2468"):
-        response = self.login(pin)
+    def auth_headers(self, pin="2468", username="alex"):
+        response = self.login(pin, username=username)
         self.assertEqual(200, response.status_code)
         token = response.get_json()["token"]
         return {"Authorization": f"Bearer {token}"}
@@ -63,28 +76,48 @@ class MobileApiAuthTests(MobileApiTestCase):
         payload = response.get_json()
         self.assertEqual("personal-finance-tracker", payload["service"])
         self.assertEqual(1, payload["api_version"])
+        self.assertTrue(payload["account_configured"])
+        self.assertIsInstance(payload["hostname"], str)
         self.assertEqual("no-store", response.headers["Cache-Control"])
         self.assertEqual("nosniff", response.headers["X-Content-Type-Options"])
 
-    def test_login_rejects_wrong_pin_and_accepts_correct_pin(self):
-        bad = self.login("0000")
-        self.assertEqual(401, bad.status_code)
-        self.assertEqual("invalid_pin", bad.get_json()["error"])
+    def test_login_rejects_wrong_credentials_and_accepts_correct_ones(self):
+        bad_pin = self.login("0000")
+        self.assertEqual(401, bad_pin.status_code)
+        self.assertEqual("invalid_credentials", bad_pin.get_json()["error"])
+
+        bad_user = self.login("2468", username="someone")
+        self.assertEqual(401, bad_user.status_code)
+        self.assertEqual("invalid_credentials", bad_user.get_json()["error"])
+
+        malformed_username = self.login("2468", username="bad name!")
+        self.assertEqual(401, malformed_username.status_code)
+        self.assertEqual("invalid_credentials", malformed_username.get_json()["error"])
 
         missing = self.client.post("/api/login", json={})
         self.assertEqual(400, missing.status_code)
-        self.assertEqual("pin_required", missing.get_json()["error"])
+        self.assertEqual("username_required", missing.get_json()["error"])
+
+        missing_pin = self.client.post("/api/login", json={"username": "alex"})
+        self.assertEqual(400, missing_pin.status_code)
+        self.assertEqual("pin_required", missing_pin.get_json()["error"])
+
+        numeric_pin = self.client.post("/api/login", json={"username": "alex", "pin": 2468})
+        self.assertEqual(400, numeric_pin.status_code)
+        self.assertEqual("pin_required", numeric_pin.get_json()["error"])
 
         malformed = self.client.post("/api/login", data="not json", content_type="text/plain")
         self.assertEqual(400, malformed.status_code)
         self.assertEqual("invalid_request", malformed.get_json()["error"])
 
-        good = self.login("2468")
+        good = self.login(username="  ALEX ")
         self.assertEqual(200, good.status_code)
         payload = good.get_json()
         self.assertTrue(payload["token"])
+        self.assertEqual("alex", payload["username"])
         self.assertEqual("home", payload["household_id"])
         self.assertTrue(payload["expires_at"])
+        self.assertEqual("AUD", payload["default_currency"])
 
     def test_protected_endpoints_require_bearer_token(self):
         for method, path in (
@@ -119,33 +152,40 @@ class MobileApiAuthTests(MobileApiTestCase):
         token = headers["Authorization"].split(" ", 1)[1]
         sessions_file = self.data_dir / SESSIONS_FILE_NAME
         self.assertTrue(sessions_file.exists())
-        self.assertNotIn(token, sessions_file.read_text(encoding="utf-8"))
+        raw_sessions = sessions_file.read_text(encoding="utf-8")
+        self.assertNotIn(token, raw_sessions)
+        saved = json.loads(raw_sessions)
+        self.assertEqual(2, saved["version"])
+        self.assertEqual("alex", saved["sessions"][0]["username"])
+        self.assertRegex(saved["sessions"][0]["account_fingerprint"], r"^[0-9a-f]{64}$")
 
-        restarted_app = create_app(self.data_dir, pin="2468", max_upload_mb=2)
+        restarted_app = create_app(self.data_dir, max_upload_mb=2)
         restarted_client = restarted_app.test_client()
         self.assertEqual(200, restarted_client.get("/api/sync", headers=headers).status_code)
 
         logout = restarted_client.post("/api/logout", headers=headers)
         self.assertEqual(200, logout.status_code)
-        third_app = create_app(self.data_dir, pin="2468", max_upload_mb=2)
+        third_app = create_app(self.data_dir, max_upload_mb=2)
         self.assertEqual(
             401,
             third_app.test_client().get("/api/sync", headers=headers).status_code,
         )
 
-    def test_changing_pin_invalidates_saved_sessions(self):
+    def test_changing_account_invalidates_saved_sessions(self):
         headers = self.auth_headers()
-        changed_app = create_app(self.data_dir, pin="9999", max_upload_mb=2)
-        client = changed_app.test_client()
+        (self.data_dir / ACCOUNT_FILE_NAME).unlink()
+        self.store.create("alex", "9999")
 
+        client = self.app.test_client()
         self.assertEqual(401, client.get("/api/sync", headers=headers).status_code)
-        self.assertEqual(200, client.post("/api/login", json={"pin": "9999"}).status_code)
+        self.assertEqual(401, client.post("/api/login", json={"username": "alex", "pin": "2468"}).status_code)
+        self.assertEqual(200, client.post("/api/login", json={"username": "alex", "pin": "9999"}).status_code)
 
     def test_corrupt_sessions_file_is_ignored(self):
         (self.data_dir / SESSIONS_FILE_NAME).write_text("{broken", encoding="utf-8")
-        restarted_app = create_app(self.data_dir, pin="2468", max_upload_mb=2)
+        restarted_app = create_app(self.data_dir, max_upload_mb=2)
         client = restarted_app.test_client()
-        login = client.post("/api/login", json={"pin": "2468"})
+        login = client.post("/api/login", json={"username": "alex", "pin": "2468"})
 
         self.assertEqual(200, login.status_code)
         token = login.get_json()["token"]
@@ -154,10 +194,32 @@ class MobileApiAuthTests(MobileApiTestCase):
             client.get("/api/sync", headers={"Authorization": f"Bearer {token}"}).status_code,
         )
 
-    def test_token_expires(self):
-        expired_app = create_app(
-            self.data_dir, pin="2468", token_ttl_seconds=0
+    def test_old_version_sessions_file_is_ignored(self):
+        (self.data_dir / SESSIONS_FILE_NAME).write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "pin_fingerprint": "0" * 64,
+                    "sessions": [
+                        {
+                            "token_sha256": "1" * 64,
+                            "expires_at": 9_999_999_999,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
         )
+        restarted_app = create_app(self.data_dir, max_upload_mb=2)
+        client = restarted_app.test_client()
+        self.assertEqual(
+            401,
+            client.get("/api/sync", headers={"Authorization": "Bearer stale-token"}).status_code,
+        )
+        self.assertEqual(200, self.login("2468", client=client).status_code)
+
+    def test_token_expires(self):
+        expired_app = create_app(self.data_dir, token_ttl_seconds=0)
         client = expired_app.test_client()
         response = self.login("2468", client=client)
         token = response.get_json()["token"]
@@ -174,6 +236,7 @@ class MobileApiAuthTests(MobileApiTestCase):
         wrong_method = self.client.get("/api/login")
         self.assertEqual(405, wrong_method.status_code)
         self.assertEqual("method_not_allowed", wrong_method.get_json()["error"])
+        self.assertEqual(405, self.client.get("/api/register").status_code)
 
     def test_login_rate_limit_is_per_client_and_uses_retry_after(self):
         for _ in range(8):
@@ -197,64 +260,168 @@ class MobileApiAuthTests(MobileApiTestCase):
         self.assertEqual(200, self.login("2468").status_code)
 
 
-class MobileApiPinTests(unittest.TestCase):
+class MobileApiAccountTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.data_dir = Path(self.temp_dir.name) / "finance"
+        self.app = create_app(self.data_dir)
+        self.client = self.app.test_client()
 
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def test_generated_pin_is_stored_reused_and_usable(self):
-        app = create_app(self.data_dir)
-        access_file = self.data_dir / ACCESS_FILE_NAME
-        self.assertTrue(access_file.exists())
-        stored = json.loads(access_file.read_text(encoding="utf-8"))
-        pin = stored["pin"]
-        self.assertRegex(pin, r"^[0-9]{6}$")
+    def register(self, username="alex", pin="2468", client=None, **kwargs):
+        return (client or self.client).post(
+            "/api/register", json={"username": username, "pin": pin}, **kwargs
+        )
 
-        app2 = create_app(self.data_dir)
-        stored2 = json.loads(access_file.read_text(encoding="utf-8"))
-        self.assertEqual(pin, stored2["pin"])
+    def test_register_creates_account_and_logs_in_while_unconfigured(self):
+        self.assertFalse(self.client.get("/api/ping").get_json()["account_configured"])
+        self.assertFalse((self.data_dir / ACCOUNT_FILE_NAME).exists())
 
-        client = app2.test_client()
-        login = client.post("/api/login", json={"pin": pin})
-        self.assertEqual(200, login.status_code)
-        self.assertEqual(401, client.post("/api/login", json={"pin": "999999"}).status_code)
-        self.assertEqual(200, app.test_client().post("/api/login", json={"pin": pin}).status_code)
+        not_setup = self.client.post(
+            "/api/login", json={"username": "alex", "pin": "2468"}
+        )
+        self.assertEqual(409, not_setup.status_code)
+        self.assertEqual("account_not_setup", not_setup.get_json()["error"])
 
-    def test_explicit_and_env_pins_override_file(self):
-        self.assertEqual("1357", resolve_pin(self.data_dir, explicit_pin="1357", env_pin="2468"))
-        self.assertEqual("2468", resolve_pin(self.data_dir, env_pin="2468"))
-        self.assertFalse((self.data_dir / ACCESS_FILE_NAME).exists())
+        malformed = self.client.post(
+            "/api/register", data="not json", content_type="text/plain"
+        )
+        self.assertEqual(400, malformed.status_code)
+        self.assertEqual("invalid_request", malformed.get_json()["error"])
 
-        app = create_app(self.data_dir, env_pin="4321")
-        client = app.test_client()
-        self.assertEqual(200, client.post("/api/login", json={"pin": "4321"}).status_code)
-        self.assertEqual(401, client.post("/api/login", json={"pin": "1234"}).status_code)
+        registered = self.register("  Alex.Smith ", "2468")
+        self.assertEqual(201, registered.status_code)
+        payload = registered.get_json()
+        self.assertTrue(payload["token"])
+        self.assertEqual("alex.smith", payload["username"])
+        self.assertEqual("home", payload["household_id"])
+        self.assertEqual("AUD", payload["default_currency"])
+        self.assertTrue(payload["expires_at"])
+        self.assertTrue(self.client.get("/api/ping").get_json()["account_configured"])
 
-    def test_invalid_pins_are_rejected(self):
-        for bad_pin in ("123", "1234567890123", "12ab", "１２３４"):
-            with self.subTest(pin=bad_pin):
-                with self.assertRaises(ValueError):
-                    resolve_pin(self.data_dir, explicit_pin=bad_pin)
-                with self.assertRaises(ValueError):
-                    create_app(self.data_dir, pin=bad_pin)
+        account_file = self.data_dir / ACCOUNT_FILE_NAME
+        raw = account_file.read_text(encoding="utf-8")
+        stored = json.loads(raw)
+        self.assertEqual("alex.smith", stored["username"])
+        self.assertRegex(stored["pin_salt"], r"^[0-9a-f]{32}$")
+        self.assertRegex(stored["pin_hash"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("2468", raw)
 
-    def test_corrupt_access_file_is_replaced(self):
+        headers = {"Authorization": f"Bearer {payload['token']}"}
+        self.assertEqual(200, self.client.get("/api/sync", headers=headers).status_code)
+
+        sessions_file = self.data_dir / SESSIONS_FILE_NAME
+        self.assertTrue(sessions_file.exists())
+        self.assertNotIn(payload["token"], sessions_file.read_text(encoding="utf-8"))
+
+        duplicate = self.register("other", "1357")
+        self.assertEqual(409, duplicate.status_code)
+        self.assertEqual("account_exists", duplicate.get_json()["error"])
+
+        logged_in = self.client.post(
+            "/api/login", json={"username": "ALEX.SMITH", "pin": "2468"}
+        )
+        self.assertEqual(200, logged_in.status_code)
+        self.assertEqual("alex.smith", logged_in.get_json()["username"])
+
+    def test_register_is_closed_once_an_account_exists(self):
+        first = self.register("alex", "2468")
+        self.assertEqual(201, first.status_code)
+
+        second = self.register("someone", "1357")
+        self.assertEqual(409, second.status_code)
+        self.assertEqual("account_exists", second.get_json()["error"])
+
+        self.assertTrue(self.app.extensions["finance_accounts"].authenticate("alex", "2468"))
+        self.assertFalse(self.app.extensions["finance_accounts"].authenticate("someone", "1357"))
+
+    def test_register_validation_errors_leave_server_unconfigured(self):
+        cases = [
+            ("short username", {"username": "ab", "pin": "2468"}, "invalid_username"),
+            ("long username", {"username": "a" * 33, "pin": "2468"}, "invalid_username"),
+            ("space username", {"username": "bad name", "pin": "2468"}, "invalid_username"),
+            ("symbol username", {"username": "bad@name", "pin": "2468"}, "invalid_username"),
+            ("numeric username", {"username": 1234, "pin": "2468"}, "invalid_username"),
+            ("missing username", {"pin": "2468"}, "invalid_username"),
+            ("short pin", {"username": "alex", "pin": "123"}, "invalid_pin"),
+            ("long pin", {"username": "alex", "pin": "1234567890123"}, "invalid_pin"),
+            ("text pin", {"username": "alex", "pin": "12ab"}, "invalid_pin"),
+            ("unicode pin", {"username": "alex", "pin": "１２３４"}, "invalid_pin"),
+            ("numeric pin", {"username": "alex", "pin": 2468}, "invalid_pin"),
+            ("missing pin", {"username": "alex"}, "invalid_pin"),
+        ]
+        for label, payload, expected_code in cases:
+            with self.subTest(label):
+                response = self.client.post("/api/register", json=payload)
+                self.assertEqual(400, response.status_code)
+                self.assertEqual(expected_code, response.get_json()["error"])
+        self.assertFalse(self.client.get("/api/ping").get_json()["account_configured"])
+
+    def test_corrupt_account_file_is_treated_as_unconfigured_and_replaced(self):
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        (self.data_dir / ACCESS_FILE_NAME).write_text("{broken", encoding="utf-8")
+        (self.data_dir / ACCOUNT_FILE_NAME).write_text("{broken", encoding="utf-8")
 
-        pin = resolve_pin(self.data_dir)
-
-        self.assertRegex(pin, r"^[0-9]{6}$")
-        stored = json.loads((self.data_dir / ACCESS_FILE_NAME).read_text(encoding="utf-8"))
-        self.assertEqual(pin, stored["pin"])
+        self.assertFalse(self.client.get("/api/ping").get_json()["account_configured"])
+        self.assertEqual(
+            409,
+            self.client.post("/api/login", json={"username": "alex", "pin": "2468"}).status_code,
+        )
+        registered = self.register("alex", "2468")
+        self.assertEqual(201, registered.status_code)
+        self.assertTrue(self.client.get("/api/ping").get_json()["account_configured"])
 
     def test_slugify(self):
         self.assertEqual("amex_platinum", slugify(" Amex  Platinum "))
         self.assertEqual("everyday", slugify("Everyday"))
         self.assertEqual("", slugify("!!!"))
+
+
+class DiscoveryResponderTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name) / "finance"
+        self.store = AccountStore(self.data_dir, iterations=1_000)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_responder_reports_service_port_name_and_account_state(self):
+        responder = DiscoveryResponder(
+            0,
+            api_port=8502,
+            account_store=self.store,
+            host="127.0.0.1",
+            name="Test Laptop",
+        ).start()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(2)
+        try:
+            wrong = b"NOT_A_DISCOVERY_REQUEST"
+            sock.sendto(wrong, ("127.0.0.1", responder.port))
+            sock.settimeout(0.3)
+            with self.assertRaises(socket.timeout):
+                sock.recvfrom(1024)
+
+            sock.settimeout(2)
+            sock.sendto(DISCOVERY_REQUEST, ("127.0.0.1", responder.port))
+            data, _address = sock.recvfrom(1024)
+            payload = json.loads(data.decode("utf-8"))
+            self.assertEqual(DISCOVERY_SERVICE, payload["service"])
+            self.assertEqual(1, payload["api_version"])
+            self.assertEqual(8502, payload["api_port"])
+            self.assertFalse(payload["account_configured"])
+            self.assertEqual("Test Laptop", payload["name"])
+
+            self.store.create("alex", "2468")
+            sock.sendto(DISCOVERY_REQUEST + b"\n", ("127.0.0.1", responder.port))
+            data, _address = sock.recvfrom(1024)
+            payload = json.loads(data.decode("utf-8"))
+            self.assertTrue(payload["account_configured"])
+        finally:
+            sock.close()
+            responder.stop()
 
 
 class MobileApiSyncTests(MobileApiTestCase):
@@ -281,9 +448,9 @@ class MobileApiSyncTests(MobileApiTestCase):
             legacy_statement.parent.mkdir(parents=True)
             legacy_statement.write_text(VALID_CSV, encoding="utf-8")
 
-            app = create_app(data_dir, pin="2468")
+            app = create_app(data_dir)
             client = app.test_client()
-            login = client.post("/api/login", json={"pin": "2468"})
+            login = client.post("/api/register", json={"username": "alex", "pin": "2468"})
             headers = {"Authorization": f"Bearer {login.get_json()['token']}"}
             payload = client.get("/api/sync", headers=headers).get_json()
 
@@ -329,9 +496,11 @@ class MobileApiSyncTests(MobileApiTestCase):
 
     def test_other_household_transactions_are_not_exposed(self):
         self.seed_statement()
-        other_app = create_app(self.data_dir, pin="2468", household_id="other")
+        other_app = create_app(self.data_dir, household_id="other")
         client = other_app.test_client()
-        token = client.post("/api/login", json={"pin": "2468"}).get_json()["token"]
+        token = client.post(
+            "/api/login", json={"username": "alex", "pin": "2468"}
+        ).get_json()["token"]
 
         payload = client.get(
             "/api/sync", headers={"Authorization": f"Bearer {token}"}

@@ -1,20 +1,105 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import duckdb
 import pandas as pd
 import streamlit as st
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "local_data"
+from scripts.local_accounts import Account, AccountError, AccountStore
+
+
+DEFAULT_DATA_DIR = REPO_ROOT / "local_data"
 DATA_DIR = Path(os.getenv("FINANCE_DATA_DIR", str(DEFAULT_DATA_DIR))).resolve()
 DATABASE_PATH = DATA_DIR / "finance.duckdb"
+AUTH_SESSION_KEY = "finance_authenticated_fingerprint"
 
 
 st.set_page_config(page_title="Personal Finance", page_icon="💰", layout="wide")
 st.title("Personal Finance")
+
+
+def _signed_in_account(store: AccountStore) -> Account | None:
+    current = store.load()
+    if current is None:
+        st.session_state.pop(AUTH_SESSION_KEY, None)
+        return None
+    if st.session_state.get(AUTH_SESSION_KEY) == current.fingerprint:
+        return current
+    st.session_state.pop(AUTH_SESSION_KEY, None)
+    return None
+
+
+def _remember_signed_in(account: Account) -> None:
+    st.session_state[AUTH_SESSION_KEY] = account.fingerprint
+
+
+def _render_auth_gate(store: AccountStore) -> Account | None:
+    signed_in = _signed_in_account(store)
+    if signed_in is not None:
+        return signed_in
+    current = store.load()
+
+    if current is None:
+        st.subheader("Create your account")
+        st.write(
+            "Set one username and PIN for this desktop. Use the same username and PIN "
+            "in the Android app to sync this household's data with your phone."
+        )
+        with st.form("create_account"):
+            username = st.text_input("Username", max_chars=32, placeholder="e.g. alex")
+            pin = st.text_input("PIN (4 to 12 digits)", type="password", max_chars=12)
+            confirm = st.text_input("Confirm PIN", type="password", max_chars=12)
+            submitted = st.form_submit_button("Create account", type="primary")
+        if submitted:
+            if pin != confirm:
+                st.error("The PINs don't match. Try again.")
+            else:
+                try:
+                    account = store.create(username, pin)
+                except AccountError as exc:
+                    st.error(exc.message)
+                else:
+                    _remember_signed_in(account)
+                    return account
+        st.caption(
+            "Your existing transactions stay exactly as they are. The PIN is stored only "
+            "as a salted PBKDF2 hash in local_data/account.json."
+        )
+    else:
+        st.subheader("Log in")
+        st.write(
+            f"Welcome back, **{current.username}**. Enter your username and PIN to open the dashboard."
+        )
+        with st.form("login"):
+            username = st.text_input("Username", max_chars=32)
+            pin = st.text_input("PIN", type="password", max_chars=12)
+            submitted = st.form_submit_button("Log in", type="primary")
+        if submitted:
+            if store.authenticate(username, pin):
+                account = store.load()
+                if account is not None:
+                    _remember_signed_in(account)
+                    return account
+            else:
+                st.error("Incorrect username or PIN.")
+        st.caption(
+            "Forgot your PIN? Delete local_data/account.json on the desktop and create a new "
+            "account here; the Android app must then sign in again with the new account."
+        )
+    return None
+
+
+account_store = AccountStore(DATA_DIR)
+account = _render_auth_gate(account_store)
+if account is None:
+    st.stop()
 
 if not DATABASE_PATH.exists():
     st.info(f"No database exists yet. Run setup and drop a CSV or PDF into: {DATA_DIR / 'accounts'}")
@@ -70,6 +155,11 @@ accounts = list(accounts or [])
 currencies = list(currencies or [])
 
 with st.sidebar:
+    st.caption(f"Signed in as **{account.username}**")
+    if st.button("Log out"):
+        st.session_state.pop(AUTH_SESSION_KEY, None)
+        st.rerun()
+    st.divider()
     st.header("Filters")
     selected_account = st.selectbox("Account", ["All", *accounts])
     selected_currency = st.selectbox("Currency", currencies or ["AUD"])
@@ -79,7 +169,7 @@ with st.sidebar:
         )
     else:
         selected_dates = ()
-    if st.button("Refresh now", width="stretch"):
+    if st.button("Refresh now"):
         st.cache_data.clear()
         st.rerun()
 
@@ -127,7 +217,7 @@ with overview_tab:
         st.bar_chart(categories)
 
 with transactions_tab:
-    st.dataframe(filtered, width="stretch", hide_index=True)
+    st.dataframe(filtered, hide_index=True)
 
 with imports_tab:
     processed_count = int((imports["status"] == "processed").sum()) if not imports.empty else 0
@@ -137,5 +227,5 @@ with imports_tab:
     col1.metric("Processed files", processed_count)
     col2.metric("Needs review", review_count)
     col3.metric("Duplicates skipped", duplicate_count)
-    st.dataframe(imports, width="stretch", hide_index=True)
+    st.dataframe(imports, hide_index=True)
 

@@ -13,7 +13,7 @@ local_data/
       statement-2026-07.pdf
   manual_entries/            Queue of phone-entered transactions (drained by the watcher)
   finance.duckdb  Dedicated analytical database
-  mobile_access.json         Auto-generated pin for the optional Android app API
+  account.json              Local username + hashed PIN (dashboard and Android app)
   mobile_sessions.json       Hashed 30-day app sessions (survive desktop restarts)
 ```
 
@@ -61,7 +61,9 @@ Linux/macOS (bash):
 
 Each start command launches the folder watcher in the background, opens the dashboard, and starts the local JSON API for the Android app on port `8502` (default bind `0.0.0.0`; override with `FINANCE_API_HOST`/`FINANCE_API_PORT`). The stop command stops all three managed processes. On Linux/macOS the services log to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log`.
 
-The API PIN is generated in `local_data/mobile_access.json` on first start unless `FINANCE_APP_PIN` or `--pin` is supplied. See [MOBILE_APP.md](MOBILE_APP.md) for connecting the phone and building the APK.
+On first start, open the dashboard (`http://127.0.0.1:8501`) or the Android app and create your local account: one username and a 4–12 digit PIN. The dashboard and the Android app share the same account, so you can create it in either one and log in with the same username and PIN in the other. Only a salted PBKDF2 hash of the PIN is stored in `local_data/account.json` (mode `0600`), and `POST /api/register` is only open while no account exists. Forgot the PIN? Delete `local_data/account.json` and create a new account; your transaction data is unchanged (the Android app must then sign in again).
+
+On home Wi-Fi the Android app finds the desktop automatically over UDP port `8502`; for Tailscale or blocked networks, enter the desktop address (`http://<laptop-ip>:8502`) in the app. See [MOBILE_APP.md](MOBILE_APP.md) for connecting the phone, the account details, and APK build instructions.
 
 ## Daily use
 

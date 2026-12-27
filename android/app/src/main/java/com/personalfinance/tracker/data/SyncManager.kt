@@ -45,13 +45,13 @@ class SyncManager(
     private suspend fun performSync(): SyncOutcome {
         val settings = settingsRepo.current()
         if (settings.serverUrl.isBlank()) {
-            return SyncOutcome.NotConfigured("Connect to the desktop app first.")
+            return SyncOutcome.NotConfigured("Set a desktop address and sign in to sync with the desktop.")
         }
         if (settings.token.isBlank()) {
-            return SyncOutcome.AuthRequired("Sign in to resume syncing with the desktop.")
+            return SyncOutcome.AuthRequired("Sign in with your username and PIN to resume syncing with the desktop.")
         }
         if (settings.tokenExpiresAt <= System.currentTimeMillis()) {
-            return authExpired("Your session expired. Sign in to reconnect.")
+            return authExpired("Your session expired. Sign in with your username and PIN to reconnect.")
         }
         _status.update { it.copy(syncing = true) }
         try {
@@ -68,7 +68,7 @@ class SyncManager(
                             )
                         }
                         FailureAction.AUTH -> {
-                            return authExpired(exc.message ?: "Your session expired. Enter your PIN to reconnect.")
+                            return authExpired(exc.message ?: "Your session expired. Sign in with your username and PIN to reconnect.")
                         }
                         FailureAction.STOP -> {
                             return failed(exc.message ?: "Could not send changes to the desktop app.")
@@ -102,7 +102,7 @@ class SyncManager(
                             )
                         }
                         FailureAction.AUTH -> {
-                            return authExpired(exc.message ?: "Your session expired. Enter your PIN to reconnect.")
+                            return authExpired(exc.message ?: "Your session expired. Sign in with your username and PIN to reconnect.")
                         }
                         FailureAction.STOP -> {
                             return failed(exc.message ?: "Could not upload to the desktop app.")
@@ -119,7 +119,7 @@ class SyncManager(
             return SyncOutcome.Success
         } catch (exc: ApiException) {
             if (exc.statusCode == 401) {
-                return authExpired(exc.message ?: "Your session expired. Enter your PIN to reconnect.")
+                return authExpired(exc.message ?: "Your session expired. Sign in with your username and PIN to reconnect.")
             }
             return failed(exc.message ?: "Could not sync with the desktop app.")
         } catch (exc: Exception) {

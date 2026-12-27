@@ -146,6 +146,6 @@ if ($phoneAddresses.Count -gt 0) {
   $urls = ($phoneAddresses | ForEach-Object { "http://${_}:$apiPort" }) -join ', '
   Write-Host "Phone server address(es): $urls"
 }
-Write-Host "App PIN is printed in the API log or stored in $(Join-Path $dataDir 'mobile_access.json') (unless FINANCE_APP_PIN is set)."
-Write-Host 'On your phone, connect over Tailscale (recommended) or home Wi-Fi. See MOBILE_APP.md.'
+Write-Host "Account: create a username and PIN on first launch in the dashboard or the Android app (stored in $(Join-Path $dataDir 'account.json'))."
+Write-Host 'On your phone, join the same Wi-Fi and open the Android app: it finds this desktop automatically. For Tailscale or other networks, enter the server address in the app Settings. See MOBILE_APP.md.'
 Write-Host 'Stop all three with: .\scripts\stop-local.ps1'

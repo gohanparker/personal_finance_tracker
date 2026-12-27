@@ -58,6 +58,36 @@ class FormatAndValidationTest {
     }
 
     @Test
+    fun usernameAndPinValidationMatchDesktopRules() {
+        assertEquals("alex.smith", Validation.normalizeUsername("  Alex.Smith "))
+        assertEquals("alex_1", Validation.normalizeUsername("ALEX_1"))
+        assertTrue(Validation.isValidUsername("alex"))
+        assertTrue(Validation.isValidUsername("  Alex.Smith "))
+        assertTrue(Validation.isValidUsername("a_b-c.1"))
+        assertTrue(Validation.isValidUsername("123"))
+        assertEquals(32, Validation.normalizeUsername("a".repeat(32)).length)
+        assertTrue(Validation.isValidUsername("a".repeat(32)))
+
+        assertFalse(Validation.isValidUsername(""))
+        assertFalse(Validation.isValidUsername("   "))
+        assertFalse(Validation.isValidUsername("ab"))
+        assertFalse(Validation.isValidUsername("a".repeat(33)))
+        assertFalse(Validation.isValidUsername("bad name"))
+        assertFalse(Validation.isValidUsername("bad@name"))
+        assertFalse(Validation.isValidUsername("-alex"))
+        assertFalse(Validation.isValidUsername(".alex"))
+
+        assertTrue(Validation.isValidPin("2468"))
+        assertTrue(Validation.isValidPin(" 0000 "))
+        assertTrue(Validation.isValidPin("123456789012"))
+        assertFalse(Validation.isValidPin(""))
+        assertFalse(Validation.isValidPin("123"))
+        assertFalse(Validation.isValidPin("1234567890123"))
+        assertFalse(Validation.isValidPin("12ab"))
+        assertFalse(Validation.isValidPin("12 34"))
+    }
+
+    @Test
     fun normalizeServerUrlAddsSchemeAndRejectsInvalidUrls() {
         assertEquals("http://100.64.0.10:8502", Validation.normalizeServerUrl("100.64.0.10:8502"))
         assertEquals("http://192.168.1.20:8502", Validation.normalizeServerUrl(" http://192.168.1.20:8502/ "))

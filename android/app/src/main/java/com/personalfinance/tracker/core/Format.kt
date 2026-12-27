@@ -37,6 +37,14 @@ object Validation {
     private val AMOUNT_RE = Regex("^[0-9]{1,10}([.][0-9]{1,2})?$")
     private val MAX_AMOUNT = BigDecimal("1000000000")
     private val FILENAME_RE = Regex("[^A-Za-z0-9._-]+")
+    private val USERNAME_RE = Regex("^[a-z0-9][a-z0-9._-]{2,31}$")
+    private val PIN_RE = Regex("^[0-9]{4,12}$")
+
+    fun normalizeUsername(raw: String): String = raw.trim().lowercase(Locale.US)
+
+    fun isValidUsername(raw: String): Boolean = USERNAME_RE.matches(normalizeUsername(raw))
+
+    fun isValidPin(raw: String): Boolean = PIN_RE.matches(raw.trim())
 
     fun slugifyAccount(raw: String): String =
         raw.trim().lowercase().replace(SLUG_RE, "_").trim('_').take(40).trim('_')

@@ -21,10 +21,20 @@ class ApiException(
 class ApiClient(private val client: OkHttpClient = defaultClient()) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    fun login(baseUrl: String, pin: String): LoginResult {
-        val body = JSONObject().put("pin", pin).toString().toRequestBody(jsonMediaType)
+    fun login(baseUrl: String, username: String, pin: String): LoginResult =
+        authenticate("/api/login", baseUrl, username, pin)
+
+    fun register(baseUrl: String, username: String, pin: String): LoginResult =
+        authenticate("/api/register", baseUrl, username, pin)
+
+    private fun authenticate(path: String, baseUrl: String, username: String, pin: String): LoginResult {
+        val body = JSONObject()
+            .put("username", username)
+            .put("pin", pin)
+            .toString()
+            .toRequestBody(jsonMediaType)
         val request = Request.Builder()
-            .url(endpoint(baseUrl, "/api/login"))
+            .url(endpoint(baseUrl, path))
             .post(body)
             .build()
         val payload = execute(request)
@@ -125,7 +135,7 @@ class ApiClient(private val client: OkHttpClient = defaultClient()) {
     private fun errorFromResponse(status: Int, body: String): ApiException {
         var code = "http_error"
         var message = when (status) {
-            401 -> "Your session has expired. Enter your PIN to reconnect."
+            401 -> "Your session has expired. Sign in with your username and PIN to reconnect."
             429 -> "Too many incorrect attempts. Wait a few minutes and try again."
             else -> "The desktop app returned an error ($status)."
         }

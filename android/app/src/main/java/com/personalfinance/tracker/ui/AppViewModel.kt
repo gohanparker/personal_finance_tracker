@@ -21,6 +21,8 @@ import com.personalfinance.tracker.data.db.PendingTransactionEntity
 import com.personalfinance.tracker.data.db.PendingUploadEntity
 import com.personalfinance.tracker.data.db.toModel
 import com.personalfinance.tracker.data.network.ApiException
+import com.personalfinance.tracker.data.network.DesktopDiscovery
+import com.personalfinance.tracker.data.network.DiscoveredDesktop
 import com.personalfinance.tracker.work.SyncScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,14 +41,27 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 
 private const val FOREGROUND_SYNC_INTERVAL_MS = 60_000L
+private const val USERNAME_HINT =
+    "Username must be 3 to 32 characters using letters, numbers, dots, dashes or underscores."
+private const val PIN_HINT = "PIN must be 4 to 12 digits."
+private const val ADDRESS_HINT = "Enter a valid desktop address, like http://192.168.0.8:8502"
+private const val GENERIC_AUTH_ERROR = "Could not connect to the desktop app."
+
+enum class AuthAction { LOGIN, REGISTER }
 
 sealed interface Gate {
     data object Loading : Gate
     data class Onboarding(
         val prefillUrl: String = "",
+        val prefillUsername: String = "",
         val notice: String? = null,
-        val busy: Boolean = false,
+        val busyAction: AuthAction? = null,
+        val discovering: Boolean = false,
+        val discoveryFailed: Boolean = false,
         val error: String? = null,
+        val manualAddressRequired: Boolean = false,
+        val discoveredName: String? = null,
+        val desktopAccountConfigured: Boolean? = null,
     ) : Gate
     data object Main : Gate
 }
@@ -54,8 +69,22 @@ sealed interface Gate {
 data class SignInOverlayState(
     val visible: Boolean = false,
     val prefillUrl: String = "",
-    val busy: Boolean = false,
+    val prefillUsername: String = "",
+    val busyAction: AuthAction? = null,
+    val discovering: Boolean = false,
+    val discoveryFailed: Boolean = false,
     val error: String? = null,
+    val manualAddressRequired: Boolean = false,
+    val discoveredName: String? = null,
+    val desktopAccountConfigured: Boolean? = null,
+)
+
+private data class AuthValidation(
+    val url: String? = null,
+    val username: String = "",
+    val pin: String = "",
+    val error: String? = null,
+    val manualAddress: Boolean = false,
 )
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -65,6 +94,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val uploadStore = ServiceLocator.uploadStore(appContext)
     private val syncManager = ServiceLocator.syncManager(appContext)
     private val api = ServiceLocator.api()
+    private val desktopDiscovery = DesktopDiscovery()
 
     private val _gate = MutableStateFlow<Gate>(Gate.Loading)
     val gate: StateFlow<Gate> = _gate.asStateFlow()
@@ -135,13 +165,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var foregroundLoopJob: Job? = null
     private var appInForeground = false
     private var lastSyncAttemptAt = 0L
+    private var discoveryGeneration = 0
 
     init {
         viewModelScope.launch {
             val current = settingsRepo.current()
             val now = System.currentTimeMillis()
             val keepLocalView = SessionPolicy.keepLocalView(
-                serverUrl = current.serverUrl,
                 hasValidSession = current.hasValidSession(now),
                 lastSyncAt = current.lastSyncAt,
                 hasLocalData = repository.hasLocalData(),
@@ -153,19 +183,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     current.token.isNotBlank() -> settingsRepo.clearToken()
                 }
             } else {
-                when {
-                    current.serverUrl.isNotBlank() && current.token.isNotBlank() -> {
-                        settingsRepo.clearToken()
-                        _gate.value = Gate.Onboarding(
-                            prefillUrl = current.serverUrl,
-                            notice = "Your session expired. Enter your PIN to reconnect.",
-                        )
-                    }
-                    current.serverUrl.isNotBlank() -> {
-                        _gate.value = Gate.Onboarding(prefillUrl = current.serverUrl)
-                    }
-                    else -> _gate.value = Gate.Onboarding()
-                }
+                val hadExpiredSession = current.token.isNotBlank()
+                if (hadExpiredSession) settingsRepo.clearToken()
+                _gate.value = Gate.Onboarding(
+                    prefillUrl = current.serverUrl,
+                    prefillUsername = current.username,
+                    notice = if (hadExpiredSession) {
+                        "Your session expired. Sign in with your username and PIN to reconnect."
+                    } else {
+                        null
+                    },
+                )
+                startDiscovery()
             }
         }
     }
@@ -237,7 +266,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (canKeepCachedView(current)) {
                     if (userInitiated) emitMessage(outcome.message)
                 } else {
-                    _gate.value = Gate.Onboarding(prefillUrl = current.serverUrl, notice = outcome.message)
+                    _gate.value = Gate.Onboarding(
+                        prefillUrl = current.serverUrl,
+                        prefillUsername = current.username,
+                        notice = outcome.message,
+                    )
+                    startDiscovery()
                 }
             }
             is SyncOutcome.Failed -> {
@@ -247,11 +281,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val current = settingsRepo.current()
                 if (canKeepCachedView(current)) {
                     if (userInitiated) emitMessage("Sign in to sync with the desktop.")
-                } else if (current.serverUrl.isNotBlank()) {
+                } else {
                     _gate.value = Gate.Onboarding(
                         prefillUrl = current.serverUrl,
-                        notice = "Enter your PIN to reconnect.",
+                        prefillUsername = current.username,
+                        notice = "Sign in with your username and PIN to reconnect.",
                     )
+                    startDiscovery()
                 }
             }
         }
@@ -259,7 +295,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun canKeepCachedView(current: AppSettings): Boolean =
         SessionPolicy.keepLocalView(
-            serverUrl = current.serverUrl,
             hasValidSession = current.hasValidSession(),
             lastSyncAt = current.lastSyncAt,
             hasLocalData = repository.hasLocalData(),
@@ -283,25 +318,165 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun signIn(rawUrl: String, pin: String) {
+    private fun startDiscovery() {
+        val generation: Int
+        when {
+            _gate.value is Gate.Onboarding -> {
+                val state = _gate.value as Gate.Onboarding
+                if (state.busyAction != null) return
+                generation = ++discoveryGeneration
+                _gate.value = state.copy(discovering = true, discoveryFailed = false)
+            }
+            _signInOverlay.value.visible -> {
+                val state = _signInOverlay.value
+                if (state.busyAction != null) return
+                generation = ++discoveryGeneration
+                _signInOverlay.value = state.copy(discovering = true, discoveryFailed = false)
+            }
+            else -> return
+        }
         viewModelScope.launch {
-            val url = Validation.normalizeServerUrl(rawUrl)
-            if (url == null) {
-                _gate.value = Gate.Onboarding(
-                    prefillUrl = rawUrl,
-                    error = "Enter a valid server address, like http://100.64.0.10:8502",
+            val found = desktopDiscovery.discover()
+            if (generation != discoveryGeneration) return@launch
+            applyDiscoveryResult(found)
+        }
+    }
+
+    private fun applyDiscoveryResult(found: DiscoveredDesktop?) {
+        val onboarding = _gate.value
+        if (onboarding is Gate.Onboarding) {
+            if (onboarding.busyAction != null) return
+            _gate.value = if (found != null) {
+                onboarding.copy(
+                    prefillUrl = found.url,
+                    discovering = false,
+                    discoveryFailed = false,
+                    manualAddressRequired = false,
+                    error = null,
+                    discoveredName = found.name.ifBlank { null },
+                    desktopAccountConfigured = found.accountConfigured,
+                )
+            } else {
+                onboarding.copy(
+                    discovering = false,
+                    discoveryFailed = true,
+                    manualAddressRequired = true,
+                    discoveredName = null,
+                    desktopAccountConfigured = null,
+                )
+            }
+            return
+        }
+        val overlay = _signInOverlay.value
+        if (overlay.visible) {
+            if (overlay.busyAction != null) return
+            _signInOverlay.value = if (found != null) {
+                overlay.copy(
+                    prefillUrl = found.url,
+                    discovering = false,
+                    discoveryFailed = false,
+                    manualAddressRequired = false,
+                    error = null,
+                    discoveredName = found.name.ifBlank { null },
+                    desktopAccountConfigured = found.accountConfigured,
+                )
+            } else {
+                overlay.copy(
+                    discovering = false,
+                    discoveryFailed = true,
+                    manualAddressRequired = true,
+                    discoveredName = null,
+                    desktopAccountConfigured = null,
+                )
+            }
+        }
+    }
+
+    fun findDesktop() {
+        startDiscovery()
+    }
+
+    private fun validateAuthInput(
+        action: AuthAction,
+        rawUrl: String,
+        fallbackUrl: String,
+        rawUsername: String,
+        rawPin: String,
+    ): AuthValidation {
+        val urlInput = rawUrl.trim().ifBlank { fallbackUrl.trim() }
+        val normalizedUrl = Validation.normalizeServerUrl(urlInput)
+            ?: return AuthValidation(error = ADDRESS_HINT, manualAddress = true)
+        val username = Validation.normalizeUsername(rawUsername)
+        val pin = rawPin.trim()
+        if (username.isBlank()) {
+            return AuthValidation(url = normalizedUrl, username = username, error = "Enter your username.")
+        }
+        if (action == AuthAction.REGISTER && !Validation.isValidUsername(username)) {
+            return AuthValidation(url = normalizedUrl, username = username, error = USERNAME_HINT)
+        }
+        if (pin.isBlank()) {
+            return AuthValidation(url = normalizedUrl, username = username, error = "Enter your PIN.")
+        }
+        if (action == AuthAction.REGISTER && !Validation.isValidPin(pin)) {
+            return AuthValidation(url = normalizedUrl, username = username, error = PIN_HINT)
+        }
+        return AuthValidation(url = normalizedUrl, username = username, pin = pin)
+    }
+
+    private fun authErrorMessage(exc: ApiException): String = when (exc.code) {
+        "invalid_credentials", "unauthorized" -> "Incorrect username or PIN. Try again."
+        "account_exists" -> "This desktop already has an account. Use Log in instead."
+        "account_not_setup" -> "No account exists on this desktop yet. Use Create account to make one."
+        "rate_limited" -> "Too many incorrect attempts. Wait a few minutes and try again."
+        "invalid_username" -> USERNAME_HINT
+        "invalid_pin" -> PIN_HINT
+        "username_required" -> "Enter your username."
+        "pin_required" -> "Enter your PIN."
+        else -> when {
+            exc.statusCode == 0 ->
+                "Can't reach the desktop app. Check the laptop is on and the address is right."
+            exc.statusCode == 401 -> "Incorrect username or PIN. Try again."
+            exc.statusCode == 429 -> "Too many incorrect attempts. Wait a few minutes and try again."
+            else -> exc.message ?: GENERIC_AUTH_ERROR
+        }
+    }
+
+    fun submitOnboarding(action: AuthAction, rawUrl: String, username: String, pin: String) {
+        viewModelScope.launch {
+            val state = _gate.value as? Gate.Onboarding ?: return@launch
+            if (state.busyAction != null) return@launch
+            discoveryGeneration++
+            val validation = validateAuthInput(action, rawUrl, state.prefillUrl, username, pin)
+            if (validation.error != null || validation.url == null) {
+                _gate.value = state.copy(
+                    prefillUrl = validation.url ?: rawUrl,
+                    prefillUsername = validation.username.ifBlank { username },
+                    busyAction = null,
+                    discovering = false,
+                    error = validation.error,
+                    manualAddressRequired = state.manualAddressRequired || validation.manualAddress,
                 )
                 return@launch
             }
-            if (pin.isBlank()) {
-                _gate.value = Gate.Onboarding(prefillUrl = url, error = "Enter your PIN.")
-                return@launch
-            }
-            _gate.value = Gate.Onboarding(prefillUrl = url, busy = true)
+            val url = validation.url
+            val cleanUsername = validation.username
+            _gate.value = state.copy(
+                prefillUrl = url,
+                prefillUsername = cleanUsername,
+                busyAction = action,
+                discovering = false,
+                error = null,
+            )
             try {
-                val result = withContext(Dispatchers.IO) { api.login(url, pin) }
+                val result = withContext(Dispatchers.IO) {
+                    when (action) {
+                        AuthAction.LOGIN -> api.login(url, cleanUsername, validation.pin)
+                        AuthAction.REGISTER -> api.register(url, cleanUsername, validation.pin)
+                    }
+                }
                 settingsRepo.saveSession(
                     serverUrl = url,
+                    username = result.username.ifBlank { cleanUsername },
                     token = result.token,
                     expiresAt = result.expiresAt,
                     householdId = result.householdId,
@@ -310,16 +485,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _gate.value = Gate.Main
                 runSync(userInitiated = false)
             } catch (exc: ApiException) {
-                val message = when (exc.statusCode) {
-                    401 -> "Incorrect PIN. Try again."
-                    429 -> "Too many incorrect attempts. Wait a few minutes and try again."
-                    else -> exc.message ?: "Could not connect to the desktop app."
-                }
-                _gate.value = Gate.Onboarding(prefillUrl = url, error = message)
-            } catch (exc: Exception) {
-                _gate.value = Gate.Onboarding(
+                val latest = _gate.value as? Gate.Onboarding ?: return@launch
+                _gate.value = latest.copy(
                     prefillUrl = url,
-                    error = "Could not connect to the desktop app.",
+                    prefillUsername = cleanUsername,
+                    busyAction = null,
+                    discovering = false,
+                    error = authErrorMessage(exc),
+                    manualAddressRequired = latest.manualAddressRequired || exc.statusCode == 0,
+                )
+            } catch (exc: Exception) {
+                val latest = _gate.value as? Gate.Onboarding ?: return@launch
+                _gate.value = latest.copy(
+                    prefillUrl = url,
+                    prefillUsername = cleanUsername,
+                    busyAction = null,
+                    discovering = false,
+                    error = GENERIC_AUTH_ERROR,
+                    manualAddressRequired = true,
                 )
             }
         }
@@ -328,37 +511,60 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun requestSignIn() {
         viewModelScope.launch {
             val current = settingsRepo.current()
+            val needsDiscovery = current.serverUrl.isBlank()
+            discoveryGeneration++
             _signInOverlay.value = SignInOverlayState(
                 visible = true,
                 prefillUrl = current.serverUrl,
+                prefillUsername = current.username,
+                discovering = needsDiscovery,
             )
+            if (needsDiscovery) startDiscovery()
         }
     }
 
     fun dismissSignIn() {
-        if (_signInOverlay.value.busy) return
+        if (_signInOverlay.value.busyAction != null) return
+        discoveryGeneration++
         _signInOverlay.value = SignInOverlayState()
     }
 
-    fun signInOverCached(rawUrl: String, pin: String) {
+    fun submitSignInOverlay(action: AuthAction, rawUrl: String, username: String, pin: String) {
         viewModelScope.launch {
-            val url = Validation.normalizeServerUrl(rawUrl)
-            if (url == null) {
-                _signInOverlay.value = _signInOverlay.value.copy(
-                    busy = false,
-                    error = "Enter a valid server address, like http://100.64.0.10:8502",
+            val state = _signInOverlay.value
+            if (!state.visible || state.busyAction != null) return@launch
+            discoveryGeneration++
+            val validation = validateAuthInput(action, rawUrl, state.prefillUrl, username, pin)
+            if (validation.error != null || validation.url == null) {
+                _signInOverlay.value = state.copy(
+                    prefillUrl = validation.url ?: rawUrl,
+                    prefillUsername = validation.username.ifBlank { username },
+                    busyAction = null,
+                    discovering = false,
+                    error = validation.error,
+                    manualAddressRequired = state.manualAddressRequired || validation.manualAddress,
                 )
                 return@launch
             }
-            if (pin.isBlank()) {
-                _signInOverlay.value = _signInOverlay.value.copy(busy = false, error = "Enter your PIN.")
-                return@launch
-            }
-            _signInOverlay.value = _signInOverlay.value.copy(prefillUrl = url, busy = true, error = null)
+            val url = validation.url
+            val cleanUsername = validation.username
+            _signInOverlay.value = state.copy(
+                prefillUrl = url,
+                prefillUsername = cleanUsername,
+                busyAction = action,
+                discovering = false,
+                error = null,
+            )
             try {
-                val result = withContext(Dispatchers.IO) { api.login(url, pin) }
+                val result = withContext(Dispatchers.IO) {
+                    when (action) {
+                        AuthAction.LOGIN -> api.login(url, cleanUsername, validation.pin)
+                        AuthAction.REGISTER -> api.register(url, cleanUsername, validation.pin)
+                    }
+                }
                 settingsRepo.saveSession(
                     serverUrl = url,
+                    username = result.username.ifBlank { cleanUsername },
                     token = result.token,
                     expiresAt = result.expiresAt,
                     householdId = result.householdId,
@@ -369,17 +575,58 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage("Signed in. Syncing now…")
                 runSync(userInitiated = false)
             } catch (exc: ApiException) {
-                val message = when (exc.statusCode) {
-                    401 -> "Incorrect PIN. Try again."
-                    429 -> "Too many incorrect attempts. Wait a few minutes and try again."
-                    else -> exc.message ?: "Could not connect to the desktop app."
-                }
-                _signInOverlay.value = _signInOverlay.value.copy(busy = false, error = message)
-            } catch (exc: Exception) {
-                _signInOverlay.value = _signInOverlay.value.copy(
-                    busy = false,
-                    error = "Could not connect to the desktop app.",
+                val latest = _signInOverlay.value
+                if (!latest.visible) return@launch
+                _signInOverlay.value = latest.copy(
+                    prefillUrl = url,
+                    prefillUsername = cleanUsername,
+                    busyAction = null,
+                    discovering = false,
+                    error = authErrorMessage(exc),
+                    manualAddressRequired = latest.manualAddressRequired || exc.statusCode == 0,
                 )
+            } catch (exc: Exception) {
+                val latest = _signInOverlay.value
+                if (!latest.visible) return@launch
+                _signInOverlay.value = latest.copy(
+                    prefillUrl = url,
+                    prefillUsername = cleanUsername,
+                    busyAction = null,
+                    discovering = false,
+                    error = GENERIC_AUTH_ERROR,
+                    manualAddressRequired = true,
+                )
+            }
+        }
+    }
+
+    fun updateServerUrl(rawUrl: String) {
+        viewModelScope.launch {
+            val trimmed = rawUrl.trim()
+            val current = settingsRepo.current()
+            if (trimmed.isEmpty()) {
+                settingsRepo.updateServerUrl("")
+                if (current.serverUrl.isNotBlank()) {
+                    emitMessage("Desktop address cleared. Cached data stays on this phone.")
+                }
+                return@launch
+            }
+            val normalized = Validation.normalizeServerUrl(trimmed)
+            if (normalized == null) {
+                emitMessage(ADDRESS_HINT)
+                return@launch
+            }
+            settingsRepo.updateServerUrl(normalized)
+            if (normalized != current.serverUrl.trimEnd('/')) {
+                emitMessage(
+                    if (current.hasValidSession()) {
+                        "Desktop address updated. Sign in to sync with it."
+                    } else {
+                        "Desktop address updated."
+                    },
+                )
+            } else {
+                emitMessage("Desktop address saved.")
             }
         }
     }
@@ -387,6 +634,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun disconnectAndErase() {
         viewModelScope.launch {
             followUpJob?.cancel()
+            discoveryGeneration++
             _signInOverlay.value = SignInOverlayState()
             SyncScheduler.cancelAll(appContext)
             syncManager.clearLocalData()
@@ -395,6 +643,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _lastUsedAccount.value = ""
             SyncScheduler.schedulePeriodic(appContext)
             _gate.value = Gate.Onboarding()
+            startDiscovery()
         }
     }
 

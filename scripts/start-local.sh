@@ -226,6 +226,6 @@ if [ -n "$phone_url_list" ]; then
   echo "Phone server address(es): $phone_url_list"
 fi
 
-echo "App PIN is printed in the API log or stored in $data_dir/mobile_access.json (unless FINANCE_APP_PIN is set)."
-echo 'On your phone, connect over Tailscale (recommended) or home Wi-Fi. See MOBILE_APP.md.'
+echo "Account: create a username and PIN on first launch in the dashboard or the Android app (stored in $data_dir/account.json)."
+echo 'On your phone, join the same Wi-Fi and open the Android app: it finds this desktop automatically. For Tailscale or other networks, enter the server address in the app Settings. See MOBILE_APP.md.'
 echo 'Stop all three with: ./scripts/stop-local.sh'

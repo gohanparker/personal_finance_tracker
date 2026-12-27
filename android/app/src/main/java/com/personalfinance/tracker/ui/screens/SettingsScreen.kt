@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -22,6 +24,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,6 +37,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,6 +61,7 @@ fun SettingsScreen(
     syncStatus: SyncStatus,
     onSyncNow: () -> Unit,
     onSignIn: () -> Unit,
+    onUpdateServerUrl: (String) -> Unit,
     onEraseLocalData: () -> Unit,
 ) {
     var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -66,10 +72,15 @@ fun SettingsScreen(
         }
     }
     var showEraseDialog by remember { mutableStateOf(false) }
+    var showAddressDialog by remember { mutableStateOf(false) }
+    var addressInput by remember { mutableStateOf("") }
+    var addressError by remember { mutableStateOf<String?>(null) }
     val signedIn = settings.hasValidSession(nowMillis)
     val connectionBanner = when {
         syncStatus.syncing -> null
-        !signedIn && settings.serverUrl.isNotBlank() ->
+        settings.serverUrl.isBlank() ->
+            "No desktop address set. Use Edit desktop address to reconnect; cached data stays on this phone."
+        !signedIn ->
             "Sign in to resume syncing. Your latest synced data is still available in the app."
         !syncStatus.lastError.isNullOrBlank() -> syncStatus.lastError
         else -> null
@@ -109,7 +120,8 @@ fun SettingsScreen(
                     },
                 )
                 Spacer(Modifier.height(8.dp))
-                InfoRow(label = "Server", value = settings.serverUrl.ifBlank { "Not set" })
+                InfoRow(label = "Account", value = settings.username.ifBlank { "Not set" })
+                InfoRow(label = "Desktop address", value = settings.serverUrl.ifBlank { "Not set" })
                 InfoRow(label = "Household", value = settings.householdId.ifBlank { "home" })
                 InfoRow(
                     label = "Session",
@@ -129,6 +141,25 @@ fun SettingsScreen(
                     },
                 )
                 InfoRow(label = "Currency", value = settings.defaultCurrency.ifBlank { "AUD" })
+
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = {
+                        addressInput = settings.serverUrl
+                        addressError = null
+                        showAddressDialog = true
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Router,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Edit desktop address")
+                }
 
                 if (connectionBanner != null) {
                     Spacer(Modifier.height(8.dp))
@@ -208,7 +239,7 @@ fun SettingsScreen(
                 Bullet("New transactions and statement uploads are saved on the phone first, then sent automatically when the desktop app is reachable.")
                 Bullet("The app syncs when you open it, every minute while it stays open, every 15 minutes in the background, and whenever you tap Sync.")
                 Bullet("If a sync can't complete, or your session needs renewing, the app keeps your latest synced copy and shows a sign-in prompt instead of hiding your data.")
-                Bullet("Your PIN is never stored. The session token is kept in app-private storage and replaced when you sign in again or cleared when you disconnect.")
+                Bullet("Your PIN is only sent to your desktop to sign in and is never stored on this phone. The session token is kept in app-private storage and replaced when you sign in again or cleared when you disconnect.")
             }
         }
 
@@ -220,6 +251,72 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 4.dp),
+        )
+    }
+
+    if (showAddressDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddressDialog = false },
+            title = { Text("Desktop address") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Use your laptop's Wi-Fi IP and port 8502, or its Tailscale address. Clearing the address keeps your cached data on this phone.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = addressInput,
+                        onValueChange = {
+                            addressInput = it
+                            addressError = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Address") },
+                        placeholder = { Text("http://192.168.0.8:8502") },
+                        isError = addressError != null,
+                        supportingText = addressError?.let { message -> { Text(message) } },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Done,
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = addressInput.trim()
+                        if (trimmed.isNotEmpty() && Validation.normalizeServerUrl(trimmed) == null) {
+                            addressError = "Enter a valid address, like http://192.168.0.8:8502"
+                        } else {
+                            onUpdateServerUrl(trimmed)
+                            showAddressDialog = false
+                        }
+                    },
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (settings.serverUrl.isNotBlank()) {
+                        TextButton(
+                            onClick = {
+                                onUpdateServerUrl("")
+                                showAddressDialog = false
+                            },
+                        ) {
+                            Text("Clear address")
+                        }
+                    }
+                    TextButton(onClick = { showAddressDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            },
         )
     }
 

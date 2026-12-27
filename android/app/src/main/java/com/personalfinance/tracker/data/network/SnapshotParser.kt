@@ -16,6 +16,7 @@ data class LoginResult(
     val householdId: String,
     val defaultCurrency: String,
     val serverTime: String,
+    val username: String,
 )
 
 object SnapshotParser {
@@ -31,6 +32,7 @@ object SnapshotParser {
             householdId = json.optNullableString("household_id") ?: "home",
             defaultCurrency = json.optNullableString("default_currency") ?: "",
             serverTime = json.optNullableString("server_time") ?: "",
+            username = json.optNullableString("username") ?: "",
         )
     }
 

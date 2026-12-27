@@ -17,7 +17,8 @@ class SnapshotParserTest {
           "server_time": "2026-08-01T12:00:00+00:00",
           "household_id": "home",
           "default_currency": "AUD",
-          "api_version": 1
+          "api_version": 1,
+          "username": "alex"
         }
     """.trimIndent()
 
@@ -101,6 +102,7 @@ class SnapshotParserTest {
         assertEquals("home", result.householdId)
         assertEquals("AUD", result.defaultCurrency)
         assertEquals("2026-08-01T12:00:00+00:00", result.serverTime)
+        assertEquals("alex", result.username)
     }
 
     @Test
@@ -110,6 +112,7 @@ class SnapshotParserTest {
         assertEquals("home", minimal.householdId)
         assertEquals("", minimal.defaultCurrency)
         assertEquals("", minimal.serverTime)
+        assertEquals("", minimal.username)
         assertTrue(minimal.expiresAt > System.currentTimeMillis())
 
         assertThrows(JSONException::class.java) {
@@ -203,7 +206,7 @@ class SnapshotParserTest {
         assertEquals(emptyList<String>(), SnapshotParser.decodeStringList(""))
         assertEquals(emptyList<String>(), SnapshotParser.decodeStringList("not json"))
 
-        assertEquals("invalid_pin", SnapshotParser.parseErrorCode("""{"error":"invalid_pin","message":"Incorrect PIN."}"""))
+        assertEquals("invalid_credentials", SnapshotParser.parseErrorCode("""{"error":"invalid_credentials","message":"Incorrect username or PIN."}"""))
         assertNull(SnapshotParser.parseErrorCode("""{"error":null}"""))
         assertNull(SnapshotParser.parseErrorCode("not json"))
 
