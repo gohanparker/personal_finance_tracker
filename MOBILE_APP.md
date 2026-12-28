@@ -15,7 +15,7 @@ The Personal Finance Android app is a self-contained native Kotlin/Jetpack Compo
 
 ## Desktop API and watcher
 
-`scripts/start_local.py` starts the stack on Windows, Linux, and macOS; `scripts/start-local.ps1` (Windows) and `scripts/start-local.sh` (Linux/macOS) are thin wrappers around it. The three services run as child processes **in this terminal window**; pressing Ctrl+C or closing the terminal kills all three. Process PIDs are recorded in `local_data/local-processes.json`.
+`scripts/start_local.py` starts the stack on Windows, Linux, and macOS; `startup/start-local.bat`/`startup/start-local.ps1` (Windows) and `startup/start-local.sh` (Linux/macOS) are thin wrappers around it. The three services run as child processes **in this terminal window**; pressing Ctrl+C or closing the terminal kills all three. Process PIDs are recorded in `local_data/local-processes.json`.
 
 | Process | Command | Purpose |
 | --- | --- | --- |
@@ -32,14 +32,14 @@ python scripts/start_local.py            # add --no-browser to skip opening the 
 
 ```powershell
 # Windows PowerShell wrapper
-powershell -ExecutionPolicy Bypass -File .\scripts\start-local.ps1      # add -NoBrowser to skip opening the dashboard
-powershell -ExecutionPolicy Bypass -File .\scripts\stop-local.ps1
+powershell -ExecutionPolicy Bypass -File .\startup\start-local.ps1      # add -NoBrowser to skip opening the dashboard
+powershell -ExecutionPolicy Bypass -File .\startup\stop-local.ps1
 ```
 
 ```bash
 # Linux/macOS bash wrapper
-./scripts/start-local.sh            # add --no-browser to skip opening the dashboard
-./scripts/stop-local.sh
+./startup/start-local.sh            # add --no-browser to skip opening the dashboard
+./startup/stop-local.sh
 ```
 
 By default the API listens on `0.0.0.0:8502` so the phone can reach it over home Wi-Fi or Tailscale. Override with `FINANCE_API_HOST` and `FINANCE_API_PORT` if needed (the UDP discovery responder follows the same port). The stop script stops the watcher, dashboard, API, and launcher processes after matching their command lines to the finance modules, so unrelated Python processes are never killed. On all platforms the three services log to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log`.
@@ -83,11 +83,11 @@ The phone and laptop must be able to reach each other. On the same home Wi-Fi th
 
 ### Option A: Home Wi-Fi with automatic discovery (recommended at home)
 
-1. Start the local stack (`start-local.ps1` on Windows, `start-local.sh` on Linux/macOS).
+1. Start the local stack (`startup\start-local.bat` or `startup\start-local.ps1` on Windows, `startup/start-local.sh` on Linux/macOS).
 2. Put the phone on the same Wi-Fi network as the laptop. Guest Wi-Fi or networks with client isolation cannot reach the laptop.
 3. Open the app. It broadcasts a small UDP probe (`FINANCE_DISCOVER_V1`) to port `8502`; the desktop API answers with its name, API port, and whether an account exists, and the app fills in the desktop address.
 4. Create an account or log in with the same username and PIN as the dashboard. If no account exists yet, either app can create it.
-5. If discovery does not find the laptop, tap the address field in the app and enter the laptop's Wi-Fi address, for example `http://192.168.1.20:8502`. `start-local.ps1` prints detected addresses such as `http://192.168.0.8:8502`.
+5. If discovery does not find the laptop, tap the address field in the app and enter the laptop's Wi-Fi address, for example `http://192.168.1.20:8502`. `startup/start-local.ps1` and `startup/start-local.sh` print detected addresses such as `http://192.168.0.8:8502`.
 
 Allow the API through the firewall on private networks:
 - **Windows:** allow Python on private networks when prompted. UDP `8502` is needed for automatic discovery and TCP `8502` for sync/upload; if discovery still fails, add an inbound rule for UDP `8502` (or just enter the address manually).
@@ -244,7 +244,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8502/api/sync -Headers $headers
 
 | Symptom | Check |
 | --- | --- |
-| App can't find the desktop automatically | Laptop is awake and the start script (`start-local.ps1` / `start-local.sh`) is running, both devices are on the same non-guest Wi-Fi, and the firewall allows UDP `8502` and TCP `8502` (or Python) on private networks. Open the desktop address field in the app and enter `http://<laptop-ip>:8502`. Test `/api/ping` from the phone browser. |
+| App can't find the desktop automatically | Laptop is awake and the start script (`startup/start-local.ps1` / `startup/start-local.sh`) is running, both devices are on the same non-guest Wi-Fi, and the firewall allows UDP `8502` and TCP `8502` (or Python) on private networks. Open the desktop address field in the app and enter `http://<laptop-ip>:8502`. Test `/api/ping` from the phone browser. |
 | App says it can't reach the desktop app | Laptop is awake, the start script is running, both devices are on the same Wi-Fi or Tailscale, the firewall allows TCP `8502`, and the address is right (including `http://` and `:8502`). On Tailscale, enter `http://100.x.y.z:8502` manually. |
 | "Incorrect username or PIN" | Usernames are not case-sensitive and the PIN is the 4–12 digit PIN set in either app. Wait 5 minutes if you hit the rate limit. |
 | "This desktop already has an account" | One account exists per desktop: use **Log in** instead of **Create account**, or create the account in the dashboard first. |
@@ -257,4 +257,4 @@ Invoke-RestMethod -Uri http://127.0.0.1:8502/api/sync -Headers $headers
 | Upload failed with "Only CSV and PDF statements are supported" | The file name must end in `.csv` or `.pdf`; re-pick the correct file. Files over 25 MB are rejected. |
 | Session expired banner | The token lifetime elapsed (30 days), the account was recreated or the PIN changed, or the token was revoked. The app stays on your cached data; tap **Sign in**, enter your username and PIN, and syncing resumes without erasing anything. |
 | App shows cached data without syncing | The desktop is off/unreachable, the session expired, the desktop address was cleared or changed, or the phone is offline. Check the Dashboard sync card for the reason; set the desktop address in **Sign in** or **Settings → Desktop address**. The latest synced copy stays usable; sync runs the next time you open or resume the app, tap **Sync**, or sign in. |
-| Watcher stopped importing | Run the stop script (`stop-local.ps1` / `stop-local.sh`) then the start script, and check the API log (on Linux/macOS `local_data/logs/api.log`). Invalid manual entries are quarantined next to the queue as `*.json.invalid`. |
+| Watcher stopped importing | Run the stop script (`startup/stop-local.ps1` / `startup/stop-local.sh`) then the start script, and check the API log (`local_data/logs/api.log`). Invalid manual entries are quarantined next to the queue as `*.json.invalid`. |

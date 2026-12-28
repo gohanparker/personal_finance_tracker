@@ -78,7 +78,7 @@ def _install_signal_handlers() -> None:
 
 
 def _stop_command() -> str:
-    return r".\scripts\stop-local.ps1" if IS_WINDOWS else "./scripts/stop-local.sh"
+    return r".\startup\stop-local.ps1" if IS_WINDOWS else "./startup/stop-local.sh"
 
 
 def _missing_venv_message() -> str:

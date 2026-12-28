@@ -30,4 +30,4 @@ cd "$repo_root"
 echo ''
 echo 'Local setup complete.'
 echo "Drop CSV and PDF files into: $repo_root/local_data/accounts"
-echo 'Start the watcher and dashboard with: ./scripts/start-local.sh'
+echo 'Start the watcher and dashboard with: ./startup/start-local.sh'

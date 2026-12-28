@@ -55,19 +55,21 @@ Windows, Linux, and macOS (one cross-platform Python launcher):
 python scripts/start_local.py            # add --no-browser to skip opening the dashboard
 ```
 
+On Windows you can also double-click `startup\start-local.bat`. It opens a console window running the same launcher; closing that window or pressing Ctrl+C stops the stack.
+
 ```powershell
 # Windows PowerShell wrapper
-powershell -ExecutionPolicy Bypass -File .\scripts\start-local.ps1      # add -NoBrowser to skip opening the dashboard
-powershell -ExecutionPolicy Bypass -File .\scripts\stop-local.ps1
+powershell -ExecutionPolicy Bypass -File .\startup\start-local.ps1      # add -NoBrowser to skip opening the dashboard
+powershell -ExecutionPolicy Bypass -File .\startup\stop-local.ps1
 ```
 
 ```bash
 # Linux/macOS bash wrapper
-./scripts/start-local.sh            # add --no-browser to skip opening the dashboard
-./scripts/stop-local.sh
+./startup/start-local.sh            # add --no-browser to skip opening the dashboard
+./startup/stop-local.sh
 ```
 
-The wrappers delegate to `scripts/start_local.py` (stdlib-only). The launcher runs the folder watcher, Streamlit dashboard, and phone API as child processes **in this same terminal window**, so pressing **Ctrl+C** or **closing the terminal kills all three services**. It logs to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log` on all platforms, records process PIDs in `local_data/local-processes.json`, opens the dashboard unless `--no-browser`/`-NoBrowser` is given, and binds the phone API to port `8502` by default (override with `FINANCE_API_HOST`/`FINANCE_API_PORT`). Windows also uses a best-effort Job Object so closing the launcher kills the whole service tree; `stop-local.ps1`/`stop-local.sh` remains available to stop the stack from another terminal.
+The wrappers in `startup/` delegate to `scripts/start_local.py` (stdlib-only). The launcher runs the folder watcher, Streamlit dashboard, and phone API as child processes **in this same terminal window**, so pressing **Ctrl+C** or **closing the terminal kills all three services**. It logs to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log` on all platforms, records process PIDs in `local_data/local-processes.json`, opens the dashboard unless `--no-browser`/`-NoBrowser` is given, and binds the phone API to port `8502` by default (override with `FINANCE_API_HOST`/`FINANCE_API_PORT`). Windows also uses a best-effort Job Object so closing the launcher kills the whole service tree; `startup/stop-local.ps1`/`startup/stop-local.sh` remains available to stop the stack from another terminal.
 
 On first start, open the dashboard (`http://127.0.0.1:8501`) or the Android app and create your local account: one username and a 4–12 digit PIN. The dashboard and the Android app share the same account, so you can create it in either one and log in with the same username and PIN in the other. Only a salted PBKDF2 hash of the PIN is stored in `local_data/account.json` (mode `0600`), and `POST /api/register` is only open while no account exists. Forgot the PIN? Delete `local_data/account.json` and create a new account; your transaction data is unchanged (the Android app must then sign in again).
 

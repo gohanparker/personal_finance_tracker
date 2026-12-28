@@ -325,7 +325,7 @@ fun OnboardingScreen(
 
             Spacer(Modifier.height(20.dp))
             Text(
-                text = "Start the desktop tracker first (scripts\\start-local.ps1). On the same Wi-Fi this app finds it automatically; for Tailscale or other networks enter the desktop address (http://<laptop-ip>:8502).",
+                text = "Start the desktop tracker first (startup\\start-local.bat). On the same Wi-Fi this app finds it automatically; for Tailscale or other networks enter the desktop address (http://<laptop-ip>:8502).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

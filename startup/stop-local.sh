@@ -2,7 +2,7 @@
 # Stop the local finance stack (launcher, watcher, dashboard, phone API)
 # started by start-local.sh. Linux/macOS counterpart of stop-local.ps1.
 #
-# Usage: ./scripts/stop-local.sh
+# Usage: ./startup/stop-local.sh
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -8,7 +8,7 @@ if (-not (Test-Path -LiteralPath $venvPython)) {
   throw 'Local environment not found. Run .\scripts\setup-local.ps1 first.'
 }
 
-$launchArgs = @((Join-Path $PSScriptRoot 'start_local.py'))
+$launchArgs = @((Join-Path $repoRoot 'scripts\start_local.py'))
 if ($NoBrowser) {
   $launchArgs += '--no-browser'
 }

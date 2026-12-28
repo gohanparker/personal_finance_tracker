@@ -3,7 +3,7 @@
 # dashboard, and phone API. Linux/macOS wrapper for scripts/start_local.py;
 # closing this terminal or pressing Ctrl+C stops all three services.
 #
-# Usage: ./scripts/start-local.sh [--no-browser]
+# Usage: ./startup/start-local.sh [--no-browser]
 # Environment overrides: FINANCE_API_HOST (default 0.0.0.0),
 #                        FINANCE_API_PORT (default 8502)
 set -euo pipefail
