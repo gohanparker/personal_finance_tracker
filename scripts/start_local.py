@@ -397,6 +397,57 @@ def _close_windows_job(handle: int | None) -> None:
         pass
 
 
+def _attach_current_process_to_job(job_handle: int | None) -> bool:
+    """Put the supervisor itself in the job so future descendants inherit it.
+
+    Assigning the supervisor once is more reliable than chasing interpreter
+    child processes after startup: Windows only adds processes created after
+    their parent joins the job, and nested-job rules can reject later direct
+    assignments of existing grandchildren.
+    """
+    if not IS_WINDOWS or not job_handle:
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+        return bool(
+            kernel32.AssignProcessToJobObject(job_handle, kernel32.GetCurrentProcess())
+        )
+    except Exception:
+        return False
+
+
+def _pid_in_job(job_handle: int | None, pid: int) -> bool:
+    if not IS_WINDOWS or not job_handle:
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.IsProcessInJob.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        kernel32.IsProcessInJob.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        process_handle = kernel32.OpenProcess(0x1000, 0, int(pid))  # query limited info
+        if not process_handle:
+            return False
+        try:
+            in_job = ctypes.c_int(0)
+            ok = kernel32.IsProcessInJob(process_handle, job_handle, ctypes.byref(in_job))
+            return bool(ok) and bool(in_job.value)
+        finally:
+            kernel32.CloseHandle(process_handle)
+    except Exception:
+        return False
+
+
 def _windows_descendant_pids(root_pids: set[int]) -> list[int]:
     """Return root PIDs and descendants ordered deepest-first."""
     if not IS_WINDOWS or not root_pids:
@@ -486,11 +537,14 @@ def _assign_pid_to_job(job_handle: int, pid: int) -> bool:
 
 
 def _attach_services_to_job(job_handle: int | None, services: list[Service]) -> None:
-    """Attach launchers and their already-running descendants to the Job Object.
+    """Fallback when the supervisor could not join the Job Object itself.
 
-    The Windows venv python.exe is a small launcher that starts the real Python
-    interpreter as a child, so both levels need to be in the job. Any processes
-    they create later inherit job membership automatically.
+    Attach launchers and their already-running descendants. Windows does not
+    retroactively add existing children when a parent joins a job, and the
+    Windows venv python.exe is a small launcher that starts the real Python
+    interpreter as a child, so both levels need to be attached. Rescan briefly
+    to catch interpreter children that spawn during startup, and only warn if
+    something is still outside the job afterwards.
     """
     global _job_warning_printed
     if not IS_WINDOWS or not job_handle or not services:
@@ -498,16 +552,20 @@ def _attach_services_to_job(job_handle: int | None, services: list[Service]) -> 
     root_pids = {service.process.pid for service in services if service.process.poll() is None}
     if not root_pids:
         return
-    # Assign deepest descendants first, then the launchers: assigning a parent
-    # to a job brings its existing children along, and assigning a child that
-    # is already in the job fails. Future children inherit job membership.
-    pids = [pid for pid in _windows_descendant_pids(root_pids) if pid != os.getpid()]
-    failed_alive = False
-    for pid in pids:
-        if _pid_alive(pid) and not _assign_pid_to_job(job_handle, pid):
-            if _pid_alive(pid):
-                failed_alive = True
-    if failed_alive and not _job_warning_printed:
+    for _attempt in range(3):
+        for pid in _windows_descendant_pids(root_pids):
+            if pid == os.getpid() or not _pid_alive(pid):
+                continue
+            if _pid_in_job(job_handle, pid):
+                continue
+            _assign_pid_to_job(job_handle, pid)
+        time.sleep(0.1)
+    remaining = [
+        pid
+        for pid in _windows_descendant_pids(root_pids)
+        if pid != os.getpid() and _pid_alive(pid) and not _pid_in_job(job_handle, pid)
+    ]
+    if remaining and not _job_warning_printed:
         _job_warning_printed = True
         print(
             "Warning: could not attach every service to a Windows Job Object. "
@@ -899,9 +957,11 @@ def _run(args: argparse.Namespace) -> int:
     services: list[Service] = []
     own_pids: set[int] = {os.getpid()}
     job_handle: int | None = None
+    job_self_attached = False
     process_file_written = False
     try:
         job_handle = _create_windows_job()
+        job_self_attached = _attach_current_process_to_job(job_handle)
         for name, command in commands:
             try:
                 service = _spawn_service(
@@ -912,7 +972,7 @@ def _run(args: argparse.Namespace) -> int:
                 return 1
             services.append(service)
             own_pids.add(service.process.pid)
-        if IS_WINDOWS and job_handle:
+        if IS_WINDOWS and job_handle and not job_self_attached:
             _attach_services_to_job(job_handle, services)
 
         api_health_host = _health_host(api_host)
@@ -1003,7 +1063,11 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     finally:
         _cleaning_up = True
-        _stop_services(services, job_handle)
+        # If the supervisor is itself in the job, closing the job handle here
+        # would terminate this process before the process file is removed (and
+        # could change the exit code). Let process exit close the handle after
+        # cleanup; any surviving job members are killed as the handle closes.
+        _stop_services(services, None if job_self_attached else job_handle)
         if process_file_written:
             _remove_process_file(process_file, own_pids)
 

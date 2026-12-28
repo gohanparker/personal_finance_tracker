@@ -15,7 +15,7 @@ The Personal Finance Android app is a self-contained native Kotlin/Jetpack Compo
 
 ## Desktop API and watcher
 
-`scripts/start-local.ps1` (Windows) and `scripts/start-local.sh` (Linux/macOS) delegate to the cross-platform Python launcher `scripts/start_local.py` and start three services as child processes **in this terminal window**; pressing Ctrl+C or closing the terminal kills all three. Process PIDs are recorded in `local_data/local-processes.json`.
+`scripts/start_local.py` starts the stack on Windows, Linux, and macOS; `scripts/start-local.ps1` (Windows) and `scripts/start-local.sh` (Linux/macOS) are thin wrappers around it. The three services run as child processes **in this terminal window**; pressing Ctrl+C or closing the terminal kills all three. Process PIDs are recorded in `local_data/local-processes.json`.
 
 | Process | Command | Purpose |
 | --- | --- | --- |
@@ -25,19 +25,24 @@ The Personal Finance Android app is a self-contained native Kotlin/Jetpack Compo
 
 The API requires Flask (pinned in `requirements-local.txt`); rerun the setup script or install the requirements into `.venv-local` if you set the environment up before this feature existed.
 
+```bash
+# Any OS with Python 3.11+
+python scripts/start_local.py            # add --no-browser to skip opening the dashboard
+```
+
 ```powershell
-# Windows PowerShell
+# Windows PowerShell wrapper
 powershell -ExecutionPolicy Bypass -File .\scripts\start-local.ps1      # add -NoBrowser to skip opening the dashboard
 powershell -ExecutionPolicy Bypass -File .\scripts\stop-local.ps1
 ```
 
 ```bash
-# Linux/macOS bash
+# Linux/macOS bash wrapper
 ./scripts/start-local.sh            # add --no-browser to skip opening the dashboard
 ./scripts/stop-local.sh
 ```
 
-By default the API listens on `0.0.0.0:8502` so the phone can reach it over home Wi-Fi or Tailscale. Override with `FINANCE_API_HOST` and `FINANCE_API_PORT` if needed (the UDP discovery responder follows the same port). The stop script stops the watcher, dashboard, API, and launcher processes after matching their command lines to the finance modules, so unrelated Python processes are never killed. On Linux/macOS the three services log to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log`.
+By default the API listens on `0.0.0.0:8502` so the phone can reach it over home Wi-Fi or Tailscale. Override with `FINANCE_API_HOST` and `FINANCE_API_PORT` if needed (the UDP discovery responder follows the same port). The stop script stops the watcher, dashboard, API, and launcher processes after matching their command lines to the finance modules, so unrelated Python processes are never killed. On all platforms the three services log to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log`.
 
 ### Manual start (optional)
 
@@ -226,14 +231,14 @@ Invoke-RestMethod -Uri http://127.0.0.1:8502/api/sync -Headers $headers
 ## Testing the desktop side
 
 ```powershell
-.\.venv-local\Scripts\python.exe -m unittest scripts.test_local_accounts scripts.test_local_dashboard scripts.test_mobile_api scripts.test_local_ingestion -v
+.\.venv-local\Scripts\python.exe -m unittest scripts.test_local_accounts scripts.test_local_dashboard scripts.test_mobile_api scripts.test_local_ingestion scripts.test_start_local -v
 ```
 
 ```bash
-./.venv-local/bin/python -m unittest scripts.test_local_accounts scripts.test_local_dashboard scripts.test_mobile_api scripts.test_local_ingestion -v
+./.venv-local/bin/python -m unittest scripts.test_local_accounts scripts.test_local_dashboard scripts.test_mobile_api scripts.test_local_ingestion scripts.test_start_local -v
 ```
 
-`scripts/test_local_accounts.py` covers account creation, username/PIN validation, PIN hashing, fingerprint changes, and corrupt files. `scripts/test_local_dashboard.py` covers the dashboard create-account/login/logout gate, the rolling quick date presets, and custom/All-dates filtering. `scripts/test_mobile_api.py` covers registration, login/rate limiting, session v2 persistence across restarts, account fingerprint invalidation, UDP discovery, auth enforcement, snapshot construction (including household filtering), transaction validation and watcher import, upload safety (path traversal names, collision-safe naming, size limits, cleanup), and error responses. `scripts/test_local_ingestion.py` includes manual-entry drain, upsert, quarantine, and rule recategorization tests. Android unit tests (`.\gradlew.bat testDebugUnitTest`) cover dashboard calculations with date ranges, date preset/custom range resolution, formatting/validation, session policy, discovery protocol, and snapshot parsing.
+`scripts/test_local_accounts.py` covers account creation, username/PIN validation, PIN hashing, fingerprint changes, and corrupt files. `scripts/test_local_dashboard.py` covers the dashboard create-account/login/logout gate, the rolling quick date presets, and custom/All-dates filtering. `scripts/test_mobile_api.py` covers registration, login/rate limiting, session v2 persistence across restarts, account fingerprint invalidation, UDP discovery, auth enforcement, snapshot construction (including household filtering), transaction validation and watcher import, upload safety (path traversal names, collision-safe naming, size limits, cleanup), and error responses. `scripts/test_local_ingestion.py` includes manual-entry drain, upsert, quarantine, and rule recategorization tests. `scripts/test_start_local.py` covers launcher port probing, process-file liveness/staleness, and phone address filtering. Android unit tests (`.\gradlew.bat testDebugUnitTest`) cover dashboard calculations with date ranges, date preset/custom range resolution, formatting/validation, session policy, discovery protocol, and snapshot parsing.
 
 ## Troubleshooting
 
