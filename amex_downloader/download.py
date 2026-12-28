@@ -4,15 +4,28 @@ import asyncio
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
+
+
+def default_profile_dir():
+    """Dedicated browser profile folder (holds the signed-in session)."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / "AmexAUDownloader" / "browser"
+
 
 HERE = Path(__file__).resolve().parent
 LOGIN_URL = "https://www.americanexpress.com/en-au/account/login"
 RECIPE = HERE / "recipe.json"
 CREDENTIALS = Path(os.environ.get("AMEX_CREDENTIALS_FILE", str(HERE / "credentials.json"))).expanduser()
 OUTPUT = HERE.parent / "amex_statements" / "csv"
-PROFILE = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".local" / "share"))) / "AmexAUDownloader" / "browser"
+PROFILE = default_profile_dir()
 
 
 def amex_url(url):
