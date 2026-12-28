@@ -4,6 +4,7 @@ node_modules/
 *.tmp
 outputs/
 .env
+credentials.json
 __pycache__/
 .pytest_cache/
 ingestion_placeholder.tmp
