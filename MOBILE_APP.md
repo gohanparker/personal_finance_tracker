@@ -15,7 +15,7 @@ The Personal Finance Android app is a self-contained native Kotlin/Jetpack Compo
 
 ## Desktop API and watcher
 
-`scripts/start-local.ps1` (Windows) and `scripts/start-local.sh` (Linux/macOS) start three background processes and record their PIDs in `local_data/local-processes.json`:
+`scripts/start-local.ps1` (Windows) and `scripts/start-local.sh` (Linux/macOS) delegate to the cross-platform Python launcher `scripts/start_local.py` and start three services as child processes **in this terminal window**; pressing Ctrl+C or closing the terminal kills all three. Process PIDs are recorded in `local_data/local-processes.json`.
 
 | Process | Command | Purpose |
 | --- | --- | --- |
@@ -26,16 +26,18 @@ The Personal Finance Android app is a self-contained native Kotlin/Jetpack Compo
 The API requires Flask (pinned in `requirements-local.txt`); rerun the setup script or install the requirements into `.venv-local` if you set the environment up before this feature existed.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\start-local.ps1
+# Windows PowerShell
+powershell -ExecutionPolicy Bypass -File .\scripts\start-local.ps1      # add -NoBrowser to skip opening the dashboard
 powershell -ExecutionPolicy Bypass -File .\scripts\stop-local.ps1
 ```
 
 ```bash
+# Linux/macOS bash
 ./scripts/start-local.sh            # add --no-browser to skip opening the dashboard
 ./scripts/stop-local.sh
 ```
 
-By default the API listens on `0.0.0.0:8502` so the phone can reach it over home Wi-Fi or Tailscale. Override with `FINANCE_API_HOST` and `FINANCE_API_PORT` if needed (the UDP discovery responder follows the same port). The stop script stops the watcher, dashboard, and API processes (and any stray copies of those services) after matching their command lines to the finance modules, so unrelated Python processes are never killed. On Linux/macOS the three services log to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log`.
+By default the API listens on `0.0.0.0:8502` so the phone can reach it over home Wi-Fi or Tailscale. Override with `FINANCE_API_HOST` and `FINANCE_API_PORT` if needed (the UDP discovery responder follows the same port). The stop script stops the watcher, dashboard, API, and launcher processes after matching their command lines to the finance modules, so unrelated Python processes are never killed. On Linux/macOS the three services log to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log`.
 
 ### Manual start (optional)
 

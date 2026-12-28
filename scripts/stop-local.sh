@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stop the local finance stack (watcher, dashboard, phone API) started by
-# start-local.sh. Linux/macOS counterpart of stop-local.ps1.
+# Stop the local finance stack (launcher, watcher, dashboard, phone API)
+# started by start-local.sh. Linux/macOS counterpart of stop-local.ps1.
 #
 # Usage: ./scripts/stop-local.sh
 set -euo pipefail
@@ -8,8 +8,9 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 process_file="$repo_root/local_data/local-processes.json"
 
-target_names=('Watcher' 'Dashboard' 'Phone API')
+target_names=('Launcher' 'Watcher' 'Dashboard' 'Phone API')
 target_patterns=(
+  'scripts/start_local\.py'
   '-m scripts\.local_ingestion'
   '-m streamlit run .*local_dashboard\.py'
   '-m scripts\.mobile_api'

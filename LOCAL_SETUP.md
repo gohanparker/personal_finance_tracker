@@ -48,21 +48,21 @@ The setup creates an isolated `.venv-local` Python environment, initializes the 
 
 ## Start and stop
 
-Windows (PowerShell):
+Windows, Linux, and macOS (one cross-platform Python launcher):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\start-local.ps1
+# Windows PowerShell
+powershell -ExecutionPolicy Bypass -File .\scripts\start-local.ps1      # add -NoBrowser to skip opening the dashboard
 powershell -ExecutionPolicy Bypass -File .\scripts\stop-local.ps1
 ```
 
-Linux/macOS (bash):
-
 ```bash
+# Linux/macOS bash
 ./scripts/start-local.sh            # add --no-browser to skip opening the dashboard
 ./scripts/stop-local.sh
 ```
 
-Each start command launches the folder watcher in the background, opens the dashboard, and starts the local JSON API for the Android app on port `8502` (default bind `0.0.0.0`; override with `FINANCE_API_HOST`/`FINANCE_API_PORT`). The stop command stops all three managed processes. On Linux/macOS the services log to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log`.
+Both wrappers delegate to `scripts/start_local.py` (stdstdlib-only). The launcher runs the folder watcher, Streamlit dashboard, and phone API as child processes **in this same terminal window**, so pressing **Ctrl+C** or **closing the terminal kills all three services**. It logs to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log`, records process PIDs in `local_data/local-processes.json`, opens the dashboard unless `--no-browser`/`-NoBrowser` is given, and binds the phone API to port `8502` by default (override with `FINANCE_API_HOST`/`FINANCE_API_PORT`). Windows also uses a best-effort Job Object so closing the launcher kills the whole service tree; `stop-local.ps1`/`stop-local.sh` remains available to stop the stack from another terminal.
 
 On first start, open the dashboard (`http://127.0.0.1:8501`) or the Android app and create your local account: one username and a 4–12 digit PIN. The dashboard and the Android app share the same account, so you can create it in either one and log in with the same username and PIN in the other. Only a salted PBKDF2 hash of the PIN is stored in `local_data/account.json` (mode `0600`), and `POST /api/register` is only open while no account exists. Forgot the PIN? Delete `local_data/account.json` and create a new account; your transaction data is unchanged (the Android app must then sign in again).
 

@@ -3,6 +3,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $processFile = Join-Path $repoRoot 'local_data\local-processes.json'
 
 $targets = @(
+  @{ Name = 'Launcher'; Pattern = 'scripts[\\/]start_local\.py\b' },
   @{ Name = 'Watcher'; Pattern = '-m\s+scripts\.local_ingestion\b' },
   @{ Name = 'Dashboard'; Pattern = '-m\s+streamlit\s+run\s+scripts[/\\]local_dashboard\.py\b' },
   @{ Name = 'Phone API'; Pattern = '-m\s+scripts\.mobile_api\b' }
@@ -18,11 +19,18 @@ foreach ($target in $targets) {
 
   foreach ($candidate in $candidates) {
     $alive = Get-CimInstance Win32_Process -Filter "ProcessId = $($candidate.ProcessId)" -ErrorAction SilentlyContinue
-    # A venv launcher stopped with its tree takes its Python child down first; skip children that are already gone.
+    # A stopped parent takes its children down too; skip children that are already gone.
     if (-not $alive -or -not $alive.CommandLine -or -not [regex]::IsMatch([string]$alive.CommandLine, $target.Pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
       continue
     }
-    & taskkill.exe /PID $candidate.ProcessId /T /F 2>$null | Out-Null
+    # taskkill writes errors to stderr if the process exits mid-scan; do not let that abort cleanup.
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      & taskkill.exe /PID $candidate.ProcessId /T /F 2>$null | Out-Null
+    } finally {
+      $ErrorActionPreference = $previousErrorAction
+    }
     Write-Host "Stopped $($target.Name) (PID $($candidate.ProcessId))."
     $stopped++
   }
