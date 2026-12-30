@@ -3,7 +3,10 @@ from __future__ import annotations
 import io
 import json
 import socket
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -475,6 +478,43 @@ class MobileApiSyncTests(MobileApiTestCase):
             self.assertFalse((data_dir / "Inbox").exists())
             self.assertTrue((data_dir / "accounts" / "everyday" / "statement.csv").exists())
             self.assertIn("everyday", payload["accounts"])
+
+    def test_sync_waits_for_database_lock_instead_of_returning_busy(self):
+        self.seed_statement()
+        headers = self.auth_headers()
+        ready = Path(self.temp_dir.name) / "writer_ready"
+        writer_code = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "import duckdb\n"
+            "connection = duckdb.connect(sys.argv[1])\n"
+            "Path(sys.argv[2]).write_text('ready', encoding='utf-8')\n"
+            "time.sleep(float(sys.argv[3]))\n"
+            "connection.close()\n"
+        )
+        writer = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                writer_code,
+                str(self.settings.database_path),
+                str(ready),
+                "0.5",
+            ]
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and writer.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists())
+            started = time.monotonic()
+            response = self.client.get("/api/sync", headers=headers)
+            elapsed = time.monotonic() - started
+            self.assertEqual(200, response.status_code)
+            self.assertGreaterEqual(elapsed, 0.25)
+            self.assertEqual(2, len(response.get_json()["transactions"]))
+        finally:
+            writer.wait(timeout=5)
 
     def test_sync_returns_transactions_imports_and_filters(self):
         self.seed_statement()

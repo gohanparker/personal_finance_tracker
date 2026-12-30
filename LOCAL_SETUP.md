@@ -1,6 +1,6 @@
 # Free local setup
 
-This version needs no Google Drive, Google Cloud project, billing account, database server, or paid dashboard.
+This version needs no paid services, billing account, database server, or paid dashboard. Google Drive sync for Up Bank transactions is optional and uses a free Google account. For the shortest path from install to running, see [QUICKSTART.md](QUICKSTART.md).
 
 ## What runs locally
 
@@ -16,6 +16,10 @@ local_data/                  Private local data (gitignored)
   finance.duckdb  Dedicated analytical database
   account.json              Local username + hashed PIN (dashboard and Android app)
   mobile_sessions.json       Hashed 30-day app sessions (survive desktop restarts)
+  up_api_token              Optional Up Bank Personal Access Token (keep private)
+  up_sync_state.json        Up Bank/Drive sync status shown in the dashboard
+  google-drive.json         Optional Google Drive folder configuration for Up sync
+  credentials/              Private Google OAuth client JSON and tokens (never share)
 ```
 
 Only the folder-name skeleton `account_folders.json` is tracked in Git. Adding an account in the dashboard's **Accounts** tab creates its folder under `local_data/accounts/` and records it in `account_folders.json`. Setup, the watcher, and the phone API also create any missing folders listed there and never delete or overwrite existing folders or files. The folders and statements themselves stay inside the gitignored `local_data/` folder.
@@ -101,6 +105,72 @@ The default currency is `AUD`. A CSV `Currency` column overrides it. To use anot
 ```bash
 ./.venv-local/bin/python -m scripts.local_ingestion --currency "USD"
 ```
+
+## Up Bank API sync
+
+Up Bank has a free personal API. Create a Personal Access Token in the Up app under **Data sharing → Personal Access Token**, then save it to `local_data/up_api_token` with no extra text:
+
+```bash
+install -m 600 /dev/null local_data/up_api_token
+# paste the token into the file and save
+```
+
+On Windows, create `local_data\up_api_token` in a text editor and keep it private. Alternatively, set the `UP_API_TOKEN` environment variable, point `UP_API_TOKEN_FILE` at a token file, or pass `--token-file PATH` to `ping`/`sync`.
+
+Test the token and run a manual sync from the repository root:
+
+```bash
+./.venv-local/bin/python -m scripts.up_bank ping
+./.venv-local/bin/python -m scripts.up_bank sync
+```
+
+```powershell
+.\.venv-local\Scripts\python.exe -m scripts.up_bank ping
+.\.venv-local\Scripts\python.exe -m scripts.up_bank sync
+```
+
+When a token is configured, the normal local stack's watcher syncs automatically at startup and every 5 minutes (change with `python -m scripts.local_ingestion --up-sync-interval N`, or set `0` to disable). All Up accounts (Spending and Savers) import into the `up` account ID; use `--account-id` with `scripts.up_bank sync` or `--up-account-id` with `scripts.local_ingestion` to file them elsewhere. Only settled transactions are imported, so pending card holds appear after they settle. Internal transfers between Up accounts are stored as `transfer` rows so they do not inflate income or expense totals. Up transactions use the same local keyword rules in `local_data/category_rules.json`; Up's own categories remain in the stored raw payload.
+
+The first sync fetches your full settled history. Later syncs re-check the last 30 days for late settlements, and a full reconciliation runs weekly (or when you pass `--full`) to pick up older changes and remove transactions Up no longer returns. The dashboard sidebar shows the last sync time and any sync error. Because API-synced transactions come straight from Up, do not also drop an Up CSV export into `local_data/accounts/up` or the transactions will be imported twice. If the local stack is already running, let the watcher handle syncing before running a manual `sync` command; only one process can write to the DuckDB file at a time (`ping` is always safe).
+
+The token stays in the gitignored `local_data` folder. Revoke or replace it from the Up app's Data sharing screen if it leaks or expires. If you back up `local_data`, keep `up_api_token` out of shared copies. Sync status is stored in `local_data/up_sync_state.json`.
+
+## Google Drive sync for Up data
+
+Google Drive sync is optional and only covers Up Bank rows. It stores a versioned JSON snapshot named `up_transactions.json` in a private Drive folder (default `Personal Finance Tracker`) so a second computer can load the same Up data without moving statements, manual entries, or the DuckDB file. The local DuckDB still keeps its own Up mirror for the dashboard fallback, phone API, and offline use.
+
+### One-time Google setup
+
+1. In the Google Cloud Console (<https://console.cloud.google.com/>), create or select a project and enable **Google Drive API** under **APIs & Services → Library**. A billing account is not required.
+2. On **APIs & Services → OAuth consent screen**, configure the app for personal use. For a personal Gmail account, choose External and add your own Google account as a test user. If your app stays in testing mode, Google may expire the saved authorization after 7 days; rerun setup if that happens.
+3. On **APIs & Services → Credentials**, create an **OAuth client ID** of type **Desktop app** and download the JSON. Save it as `local_data/credentials/google-oauth-client.json`.
+4. Run the setup command from the repository root and approve access in the browser:
+
+   ```bash
+   ./.venv-local/bin/python -m scripts.google_drive setup
+   ```
+
+   ```powershell
+   .\.venv-local\Scripts\python.exe -m scripts.google_drive setup
+   ```
+
+The command creates or reuses the Drive folder and saves `local_data/google-drive.json` (folder and snapshot IDs) plus `local_data/credentials/google-drive-token.json`. It requests only the `drive.file` scope, which lets the tracker manage files it creates or opens. Use `--folder-name "My Finance"` for a different folder name. On a computer without a browser session, `--no-browser` writes the consent URL to `local_data/credentials/google-drive-authorization-url.txt` and waits for the redirect on the local machine.
+
+Verify and manage the connection:
+
+```bash
+./.venv-local/bin/python -m scripts.google_drive status
+./.venv-local/bin/python -m scripts.google_drive push-up   # upload current local Up mirror now
+./.venv-local/bin/python -m scripts.google_drive pull-up   # validate the Drive snapshot and print its first row
+```
+
+### How sync works
+
+- When the desktop app opens, it first pulls the Drive Up snapshot into the local DuckDB mirror, then, if `up_api_token` is configured, fetches the latest Up transactions and pushes a fresh snapshot back to Drive. Opening the browser dashboard, starting the watcher, and each periodic watcher sync use this same path.
+- On a computer with Drive configured but no Up token, the desktop still pulls the Drive snapshot and the dashboard shows Up rows directly from Drive. Bank statements and manual entries remain local to that computer.
+- The dashboard merges Up rows from `up_transactions.json` with local non-Up transactions, and shows `Up data source: Google Drive` in the sidebar. If Drive is unreachable or the snapshot is missing, it shows a warning and uses the local Up mirror instead.
+- A second computer should use the same Desktop OAuth client JSON from the same Google Cloud project and sign in with the same Google account, then run `scripts.google_drive setup`. It finds and reuses the existing `Personal Finance Tracker` folder. Do not copy tokens or share `local_data/credentials/`; each computer authorizes itself.
+- `push-up` reads the current DuckDB mirror, so stop the local stack or let the watcher handle syncing if you are not sure whether a sync is running.
 
 ## Automatic categories
 

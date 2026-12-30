@@ -9,7 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-import duckdb
+from scripts.database_lock import open_database
 
 
 logger = logging.getLogger("finance-sheets-export")
@@ -75,7 +75,7 @@ EXPORTS = OrderedDict(
 
 def read_export_tables(database_path: Path) -> OrderedDict[str, list[list[Any]]]:
     tables: OrderedDict[str, list[list[Any]]] = OrderedDict()
-    with duckdb.connect(str(database_path), read_only=True) as connection:
+    with open_database(database_path, read_only=True) as connection:
         for title, query in EXPORTS.items():
             cursor = connection.execute(query)
             headers = [column[0] for column in cursor.description]

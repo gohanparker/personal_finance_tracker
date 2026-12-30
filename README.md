@@ -2,7 +2,7 @@
 
 ## No-cost local edition
 
-The tracker can run entirely on this computer using a local source-of-truth folder, DuckDB, and a local dashboard. Files stay in the folder: additions and changes are imported, while deletions remove the corresponding transactions. It requires no Google Drive or cloud billing. Start with [LOCAL_SETUP.md](LOCAL_SETUP.md).
+The tracker can run entirely on this computer using a local source-of-truth folder, DuckDB, and a local dashboard. Files stay in the folder: additions and changes are imported, while deletions remove the corresponding transactions. It can also sync Up Bank transactions through Up's free personal API, optionally keeping a private Up snapshot in Google Drive so another computer can load the same Up data. Statements, manual entries, and all other data stay local. It requires no paid services or cloud billing. New here? Follow [QUICKSTART.md](QUICKSTART.md) for setup, startup commands, Up token instructions, and the optional Google Drive setup. For the full guide, see [LOCAL_SETUP.md](LOCAL_SETUP.md).
 
 An optional native Android app keeps its own local database on your phone and syncs with this desktop tracker through a local JSON API (no cloud services). See [MOBILE_APP.md](MOBILE_APP.md) for the desktop API, Tailscale/Wi-Fi connection, and APK build/install steps.
 

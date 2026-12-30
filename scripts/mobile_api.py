@@ -24,6 +24,7 @@ from typing import Any, Callable, Sequence
 import duckdb
 from flask import Flask, Response, g, jsonify, request
 
+from scripts.database_lock import DatabaseBusyError, open_database
 from scripts.local_accounts import AccountError, AccountStore
 from scripts.local_ingestion import (
     ACCOUNTS_DIR_NAME,
@@ -551,8 +552,7 @@ def _build_snapshot(data_dir: Path, household_id: str, default_currency: str) ->
     if not database_path.exists():
         return snapshot
 
-    connection = duckdb.connect(str(database_path), read_only=True)
-    try:
+    with open_database(database_path, read_only=True) as connection:
         account_rows = connection.execute(
             """
             SELECT DISTINCT account_id FROM v_transactions
@@ -591,8 +591,6 @@ def _build_snapshot(data_dir: Path, household_id: str, default_currency: str) ->
             ).fetchall()
         except duckdb.Error:
             import_rows = []
-    finally:
-        connection.close()
 
     import_columns = (
         "file_name", "status", "parser", "transaction_count", "error_message", "synced_at",
@@ -812,7 +810,7 @@ def create_app(
     def sync() -> Any:
         try:
             return jsonify(_build_snapshot(data_dir, household_id, default_currency))
-        except duckdb.Error:
+        except (duckdb.Error, DatabaseBusyError):
             logger.exception("Could not read the finance database")
             return _json_error(
                 "database_busy",

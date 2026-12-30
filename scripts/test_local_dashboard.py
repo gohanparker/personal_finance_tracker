@@ -2,17 +2,25 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 from streamlit.testing.v1 import AppTest
 
+from scripts import google_drive, up_bank
 from scripts.date_presets import DATE_PRESETS, preset_range
+from scripts.ingestion_models import ParsedTransaction
 from scripts.local_accounts import ACCOUNT_FILE_NAME, AccountStore
 from scripts.local_ingestion import (
     ACCOUNT_FOLDERS_ENV,
+    LocalDatabase,
     LocalIngestionPipeline,
     LocalSettings,
 )
@@ -256,6 +264,246 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
         self.assertEqual("4", self.metrics()["Transactions"])
 
 
+class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name) / "finance"
+        self._previous_data_dir = os.environ.get("FINANCE_DATA_DIR")
+        os.environ["FINANCE_DATA_DIR"] = str(self.data_dir)
+        self.settings = LocalSettings(data_dir=self.data_dir)
+        self.pipeline = LocalIngestionPipeline(self.settings)
+        self.pipeline.run_once()
+        self.today = date.today()
+        rows = [
+            (self.today, "Woolworths", "-30.00", "AUD"),
+            (self.today - timedelta(days=1), "Uber Eats", "-20.00", "AUD"),
+            (self.today - timedelta(days=10), "Bunnings", "-15.00", "AUD"),
+            (self.today - timedelta(days=45), "Coles", "-25.00", "AUD"),
+            (self.today, "Salary", "2500.00", "AUD"),
+        ]
+        csv_text = "Date,Description,Amount,Currency\n" + "\n".join(
+            f"{when.strftime('%d/%m/%Y')},{description},{amount},{currency}"
+            for when, description, amount, currency in rows
+        ) + "\n"
+        account_dir = self.settings.accounts_dir / "everyday"
+        account_dir.mkdir(parents=True, exist_ok=True)
+        (account_dir / "transactions.csv").write_text(csv_text, encoding="utf-8")
+        self.pipeline.run_once()
+        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+
+        self.app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
+        self.app.run()
+        self.app.text_input[0].input("alex")
+        self.app.text_input[1].input("2468")
+        self.app.button[0].click().run()
+        self.assertEqual(0, len(self.app.exception))
+
+    def tearDown(self):
+        if self._previous_data_dir is None:
+            os.environ.pop("FINANCE_DATA_DIR", None)
+        else:
+            os.environ["FINANCE_DATA_DIR"] = self._previous_data_dir
+        self.temp_dir.cleanup()
+
+    def category_chart(self):
+        matches = [
+            chart
+            for chart in self.app.echarts_chart
+            if (chart.key or "").startswith("finance_category_chart_")
+        ]
+        self.assertEqual(1, len(matches))
+        return matches[0]
+
+    def chart_rows(self):
+        datasets = list(self.category_chart().datasets.values())
+        self.assertEqual(1, len(datasets))
+        return datasets[0]
+
+    def drilldown_frame(self):
+        drilldown_columns = {
+            "transaction_date",
+            "account_id",
+            "description",
+            "counterparty",
+            "amount",
+            "currency",
+        }
+        frames = [
+            frame.value
+            for frame in self.app.dataframe
+            if set(frame.value.columns) == drilldown_columns
+        ]
+        return frames[0] if frames else None
+
+    def select_chart_index(self, index: int) -> None:
+        chart = self.category_chart()
+        self.app.session_state[chart.key] = {
+            "selection": {
+                "selected": [{"data_indices": [index]}],
+                "areas": [],
+            }
+        }
+        self.app.run()
+        self.assertEqual(0, len(self.app.exception))
+
+    def clear_chart_selection(self) -> None:
+        chart = self.category_chart()
+        self.app.session_state[chart.key] = {
+            "selection": {"selected": [], "areas": []}
+        }
+        self.app.run()
+        self.assertEqual(0, len(self.app.exception))
+
+    def test_chart_category_click_lists_matching_transactions(self):
+        self.assertFalse(
+            any(box.label == "Drill into category" for box in self.app.selectbox)
+        )
+        chart = self.category_chart()
+        self.assertEqual(1, len(chart.spec["series"]))
+        self.assertEqual("single", chart.spec["series"][0]["selectedMode"])
+        rows = self.chart_rows()
+        self.assertEqual(["groceries", "dining", "housing"], rows["category_id"].tolist())
+        self.assertEqual([55.0, 20.0, 15.0], rows["amount"].astype(float).tolist())
+        self.assertIsNone(self.drilldown_frame())
+
+        self.select_chart_index(0)
+        self.assertTrue(
+            any(
+                "2 transaction(s)" in item.value and "AUD 55.00" in item.value
+                for item in self.app.caption
+            )
+        )
+        frame = self.drilldown_frame()
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(["Woolworths", "Coles"], frame["description"].tolist())
+        self.assertEqual([30.0, 25.0], frame["amount"].astype(float).tolist())
+
+        self.select_chart_index(1)
+        frame = self.drilldown_frame()
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(["Uber Eats"], frame["description"].tolist())
+        self.assertTrue(any("AUD 20.00" in item.value for item in self.app.caption))
+
+        self.clear_chart_selection()
+        self.assertIsNone(self.drilldown_frame())
+
+    def test_clear_selection_button_resets_drilldown(self):
+        self.select_chart_index(0)
+        clear_buttons = [button for button in self.app.button if button.label == "Clear selection"]
+        self.assertEqual(1, len(clear_buttons))
+        clear_buttons[0].click().run()
+        self.assertEqual(0, len(self.app.exception))
+        self.assertIsNone(self.drilldown_frame())
+        self.assertFalse(any(button.label == "Clear selection" for button in self.app.button))
+
+    def test_drilldown_selection_survives_or_resets_with_date_filters(self):
+        self.select_chart_index(1)
+        self.app.sidebar.button(key="date_preset_last_week").click().run()
+        self.assertEqual(0, len(self.app.exception))
+        frame = self.drilldown_frame()
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(["Uber Eats"], frame["description"].tolist())
+
+        self.app.sidebar.button(key="date_preset_all").click().run()
+        self.assertEqual(0, len(self.app.exception))
+        frame = self.drilldown_frame()
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(["Uber Eats"], frame["description"].tolist())
+
+        self.select_chart_index(2)
+        frame = self.drilldown_frame()
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(["Bunnings"], frame["description"].tolist())
+        self.app.sidebar.button(key="date_preset_last_week").click().run()
+        self.assertEqual(0, len(self.app.exception))
+        self.assertIsNone(self.drilldown_frame())
+
+        self.app.sidebar.button(key="date_preset_all").click().run()
+        self.assertEqual(0, len(self.app.exception))
+        self.assertIsNone(self.drilldown_frame())
+
+
+class LocalDashboardDatabaseLockTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name) / "finance"
+        self._previous_data_dir = os.environ.get("FINANCE_DATA_DIR")
+        os.environ["FINANCE_DATA_DIR"] = str(self.data_dir)
+        self.settings = LocalSettings(data_dir=self.data_dir)
+        self.pipeline = LocalIngestionPipeline(self.settings)
+        self.pipeline.run_once()
+        today = date.today().strftime("%d/%m/%Y")
+        account_dir = self.settings.accounts_dir / "everyday"
+        account_dir.mkdir(parents=True, exist_ok=True)
+        (account_dir / "transactions.csv").write_text(
+            f"Date,Description,Amount,Currency\n{today},Coffee,-5.50,AUD\n",
+            encoding="utf-8",
+        )
+        self.pipeline.run_once()
+        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+        self.app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
+        self.app.run()
+        self.app.text_input[0].input("alex")
+        self.app.text_input[1].input("2468")
+        self.app.button[0].click().run()
+        self.assertEqual(0, len(self.app.exception))
+
+    def tearDown(self):
+        if self._previous_data_dir is None:
+            os.environ.pop("FINANCE_DATA_DIR", None)
+        else:
+            os.environ["FINANCE_DATA_DIR"] = self._previous_data_dir
+        self.temp_dir.cleanup()
+
+    def test_refresh_waits_for_writer_instead_of_showing_lock_warning(self):
+        ready = Path(self.temp_dir.name) / "writer_ready"
+        writer_code = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "import duckdb\n"
+            "connection = duckdb.connect(sys.argv[1])\n"
+            "Path(sys.argv[2]).write_text('ready', encoding='utf-8')\n"
+            "time.sleep(float(sys.argv[3]))\n"
+            "connection.close()\n"
+        )
+        writer = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                writer_code,
+                str(self.data_dir / "finance.duckdb"),
+                str(ready),
+                "0.6",
+            ]
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and writer.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists())
+            refresh_buttons = [
+                button for button in self.app.sidebar.button if button.label == "Refresh now"
+            ]
+            self.assertEqual(1, len(refresh_buttons))
+            refresh_buttons[0].click().run()
+            self.assertEqual(0, len(self.app.exception))
+            self.assertFalse(
+                any(
+                    "busy" in warning.value.lower() or "lock" in warning.value.lower()
+                    for warning in self.app.warning
+                )
+            )
+            metrics = {metric.label: metric.value for metric in self.app.metric}
+            self.assertEqual("1", metrics["Transactions"])
+        finally:
+            writer.wait(timeout=5)
+
+
 class LocalDashboardAccountsTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -333,6 +581,229 @@ class LocalDashboardAccountsTests(unittest.TestCase):
         self.assertEqual(
             ["amex_credit_card", "up"],
             json.loads(self.skeleton_path.read_text(encoding="utf-8"))["folders"],
+        )
+
+
+class UpBankStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name) / "finance"
+        self._previous_data_dir = os.environ.get("FINANCE_DATA_DIR")
+        self._previous_token = os.environ.get("UP_API_TOKEN")
+        os.environ["FINANCE_DATA_DIR"] = str(self.data_dir)
+        os.environ.pop("UP_API_TOKEN", None)
+        LocalIngestionPipeline(LocalSettings(data_dir=self.data_dir)).run_once()
+        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+
+    def tearDown(self):
+        if self._previous_data_dir is None:
+            os.environ.pop("FINANCE_DATA_DIR", None)
+        else:
+            os.environ["FINANCE_DATA_DIR"] = self._previous_data_dir
+        if self._previous_token is None:
+            os.environ.pop("UP_API_TOKEN", None)
+        else:
+            os.environ["UP_API_TOKEN"] = self._previous_token
+        self.temp_dir.cleanup()
+
+    def test_sidebar_shows_up_sync_time_and_error(self):
+        (self.data_dir / "up_sync_state.json").write_text(
+            json.dumps(
+                {
+                    "last_sync_at": "2026-12-02T00:00:00Z",
+                    "last_error": "token expired",
+                }
+            ),
+            encoding="utf-8",
+        )
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
+        app.run()
+        app.text_input[0].input("alex")
+        app.text_input[1].input("2468")
+        app.button[0].click().run()
+
+        self.assertEqual(0, len(app.exception))
+        captions = [item.value for item in app.sidebar.caption]
+        self.assertTrue(any("Up Bank synced" in value for value in captions))
+        self.assertTrue(any("token expired" in value for value in captions))
+
+
+class LocalDashboardDriveTests(unittest.TestCase):
+    ENV_KEYS = ("FINANCE_DATA_DIR", "UP_API_TOKEN", "UP_API_TOKEN_FILE")
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name) / "finance"
+        self._previous_env = {key: os.environ.get(key) for key in self.ENV_KEYS}
+        os.environ["FINANCE_DATA_DIR"] = str(self.data_dir)
+        os.environ["UP_API_TOKEN"] = ""
+        os.environ["UP_API_TOKEN_FILE"] = ""
+        self.settings = LocalSettings(data_dir=self.data_dir)
+        self.pipeline = LocalIngestionPipeline(self.settings)
+        self.pipeline.run_once()
+        today = date.today().strftime("%d/%m/%Y")
+        account_dir = self.settings.accounts_dir / "everyday"
+        account_dir.mkdir(parents=True, exist_ok=True)
+        (account_dir / "transactions.csv").write_text(
+            f"Date,Description,Amount,Currency\n{today},Local Coffee,-5.50,AUD\n",
+            encoding="utf-8",
+        )
+        self.pipeline.run_once()
+        database = LocalDatabase(self.settings)
+        database.bootstrap()
+        database.sync_api_transactions(
+            source_system="up_api",
+            parser_name="up_bank_api_v1",
+            transactions=[
+                ParsedTransaction(
+                    transaction_date=date.today(),
+                    description="Local Old Up",
+                    amount=Decimal("12.00"),
+                    transaction_type="expense",
+                    currency="AUD",
+                    account_id="up",
+                    source_record_id="local-up-1",
+                )
+            ],
+        )
+        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+
+    def tearDown(self):
+        for key, value in self._previous_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self.temp_dir.cleanup()
+
+    def configure_drive(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "google-drive.json").write_text(
+            json.dumps({"folder_id": "folder-1", "folder_name": "Finance"}),
+            encoding="utf-8",
+        )
+
+    def drive_snapshot(self) -> dict:
+        today = date.today().isoformat()
+        return {
+            "schema_version": 1,
+            "household_id": "home",
+            "source_system": "up_api",
+            "updated_at": "2026-12-30T00:00:00Z",
+            "transactions": [
+                {
+                    "transaction_id": "tx-drive-1",
+                    "source_record_id": "drive-up-1",
+                    "transaction_date": today,
+                    "account_id": "up",
+                    "description": "Drive Up Fresh",
+                    "counterparty": None,
+                    "category_id": "groceries",
+                    "transaction_type": "expense",
+                    "amount": "20.00",
+                    "signed_amount": "-20.00",
+                    "currency": "AUD",
+                    "status": "posted",
+                    "source_system": "up_api",
+                    "loaded_at": "2026-12-30T00:00:00Z",
+                }
+            ],
+        }
+
+    def start_app(self) -> AppTest:
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
+        app.run()
+        app.text_input[0].input("alex")
+        app.text_input[1].input("2468")
+        app.button[0].click().run()
+        self.assertEqual(0, len(app.exception))
+        return app
+
+    @staticmethod
+    def descriptions(app: AppTest) -> list[str]:
+        found: list[str] = []
+        for frame in app.dataframe:
+            if "description" in frame.value.columns:
+                found.extend(str(value) for value in frame.value["description"].tolist())
+        return found
+
+    def test_dashboard_loads_up_rows_from_drive_and_keeps_local_statements(self):
+        self.configure_drive()
+        snapshot = self.drive_snapshot()
+
+        with mock.patch.object(
+            google_drive, "download_up_snapshot", return_value=snapshot
+        ):
+            app = self.start_app()
+
+        self.assertTrue(
+            any("Google Drive" in item.value for item in app.sidebar.caption)
+        )
+        metrics = {metric.label: metric.value for metric in app.metric}
+        self.assertEqual("2", metrics["Transactions"])
+        self.assertEqual("AUD 25.50", metrics["Expenses"])
+        descriptions = self.descriptions(app)
+        self.assertIn("Local Coffee", descriptions)
+        self.assertIn("Drive Up Fresh", descriptions)
+        self.assertNotIn("Local Old Up", descriptions)
+
+    def test_dashboard_falls_back_to_local_up_rows_when_drive_unavailable(self):
+        self.configure_drive()
+
+        with mock.patch.object(
+            google_drive,
+            "download_up_snapshot",
+            side_effect=google_drive.GoogleDriveError("Drive unavailable"),
+        ):
+            app = self.start_app()
+
+        warnings = [item.value for item in app.warning]
+        self.assertTrue(
+            any("Google Drive Up data unavailable" in value for value in warnings)
+        )
+        self.assertTrue(any("Drive unavailable" in value for value in warnings))
+        metrics = {metric.label: metric.value for metric in app.metric}
+        self.assertEqual("2", metrics["Transactions"])
+        self.assertIn("Local Old Up", self.descriptions(app))
+
+    def test_startup_sync_runs_once_per_dashboard_process(self):
+        result = {
+            "drive_configured": False,
+            "token_configured": False,
+            "drive_pull": None,
+            "up_sync": None,
+            "errors": [],
+        }
+        with mock.patch.object(
+            up_bank, "sync_all_sources", return_value=result
+        ) as mocked:
+            app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
+            app.run()
+            self.assertEqual(1, mocked.call_count)
+            app.text_input[0].input("alex")
+            app.text_input[1].input("2468")
+            app.button[0].click().run()
+            self.assertEqual(0, len(app.exception))
+            self.assertEqual(1, mocked.call_count)
+
+            second = AppTest.from_file(str(DASHBOARD), default_timeout=15)
+            second.run()
+            self.assertEqual(1, mocked.call_count)
+
+    def test_startup_sync_failure_is_recorded_and_dashboard_still_opens(self):
+        with mock.patch.object(
+            up_bank, "sync_all_sources", side_effect=RuntimeError("sync crashed")
+        ):
+            app = self.start_app()
+
+        state = json.loads(
+            (self.data_dir / "up_sync_state.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("sync crashed", state["last_error"])
+        self.assertTrue(
+            any(
+                "sync crashed" in item.value for item in app.sidebar.caption
+            )
         )
 
 

@@ -17,6 +17,7 @@ from typing import Any, Iterable
 
 import duckdb
 
+from scripts.database_lock import open_database
 from scripts.ingestion_models import FileParseError, ParsedTransaction
 from scripts.ingestion_parsers import parse_file
 from scripts.transaction_categories import (
@@ -474,6 +475,144 @@ class LocalDatabase:
                 connection.rollback()
                 raise
 
+    def sync_api_transactions(
+        self,
+        *,
+        source_system: str,
+        parser_name: str,
+        transactions: list[ParsedTransaction],
+        remove_missing: bool = False,
+    ) -> dict[str, int]:
+        now = datetime.now(timezone.utc)
+        counts = {"inserted": 0, "updated": 0, "unchanged": 0, "removed": 0}
+        with self._connect() as connection:
+            connection.begin()
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT transaction_id, source_record_id, account_id, transaction_date,
+                           description, counterparty, category_input, transaction_type,
+                           amount, currency, status, source_payload
+                    FROM transactions
+                    WHERE household_id = ? AND source_system = ?
+                    """,
+                    [self.settings.household_id, source_system],
+                ).fetchall()
+                existing: dict[str, tuple[Any, ...]] = {}
+                for row in rows:
+                    if row[1] is not None:
+                        existing[str(row[1])] = row
+
+                for transaction in transactions:
+                    payload = {
+                        "parser": parser_name,
+                        "record": transaction.raw,
+                        "source_system": source_system,
+                    }
+                    payload_text = json.dumps(payload, default=str, sort_keys=True)
+                    transaction_id = str(
+                        uuid.uuid5(
+                            uuid.NAMESPACE_URL,
+                            f"finance-api:{self.settings.household_id}:{source_system}:"
+                            f"{transaction.source_record_id}",
+                        )
+                    )
+                    old = existing.get(transaction.source_record_id)
+                    if old is not None and self._api_transaction_matches(old, transaction, payload):
+                        counts["unchanged"] += 1
+                        continue
+
+                    if old is not None:
+                        old_id = str(old[0])
+                        connection.execute(
+                            "DELETE FROM transactions WHERE transaction_id IN (?, ?)",
+                            [old_id, transaction_id],
+                        )
+                        connection.execute(
+                            "DELETE FROM transaction_category_assignments WHERE transaction_id = ?",
+                            [old_id],
+                        )
+                        counts["updated"] += 1
+                    else:
+                        connection.execute(
+                            "DELETE FROM transactions WHERE transaction_id = ?",
+                            [transaction_id],
+                        )
+                        counts["inserted"] += 1
+
+                    connection.execute(
+                        """
+                        INSERT INTO transactions (
+                          transaction_id, household_id, account_id, transaction_date,
+                          description, counterparty, category_input, transaction_type,
+                          amount, currency, status, source_system, source_record_id,
+                          source_file_uri, loaded_at, source_payload
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            transaction_id,
+                            self.settings.household_id,
+                            transaction.account_id,
+                            transaction.transaction_date,
+                            transaction.description,
+                            transaction.counterparty,
+                            transaction.category_input,
+                            transaction.transaction_type,
+                            transaction.amount,
+                            transaction.currency,
+                            transaction.status,
+                            source_system,
+                            transaction.source_record_id,
+                            f"api://{source_system}/{transaction.source_record_id}",
+                            now,
+                            payload_text,
+                        ],
+                    )
+
+                if remove_missing:
+                    keep = {transaction.source_record_id for transaction in transactions}
+                    for record_id, row in existing.items():
+                        if record_id in keep:
+                            continue
+                        old_id = str(row[0])
+                        connection.execute(
+                            "DELETE FROM transactions WHERE transaction_id = ?",
+                            [old_id],
+                        )
+                        connection.execute(
+                            "DELETE FROM transaction_category_assignments WHERE transaction_id = ?",
+                            [old_id],
+                        )
+                        counts["removed"] += 1
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return counts
+
+    @staticmethod
+    def _api_transaction_matches(
+        row: tuple[Any, ...],
+        transaction: ParsedTransaction,
+        payload: dict[str, Any],
+    ) -> bool:
+        try:
+            existing_payload = json.loads(row[11]) if row[11] else None
+        except (TypeError, ValueError):
+            return False
+        return (
+            row[2] == transaction.account_id
+            and row[3] == transaction.transaction_date
+            and row[4] == transaction.description
+            and row[5] == transaction.counterparty
+            and row[6] == transaction.category_input
+            and row[7] == transaction.transaction_type
+            and Decimal(row[8]) == transaction.amount
+            and row[9] == transaction.currency
+            and row[10] == transaction.status
+            and existing_payload == payload
+        )
+
     def sync_success(
         self,
         source_file: Path,
@@ -779,8 +918,8 @@ class LocalDatabase:
             ],
         )
 
-    def _connect(self) -> duckdb.DuckDBPyConnection:
-        return duckdb.connect(str(self.settings.database_path))
+    def _connect(self):
+        return open_database(self.settings.database_path, read_only=False)
 
 
 class LocalIngestionPipeline:
@@ -1179,8 +1318,26 @@ def _default_data_dir() -> Path:
     return REPO_ROOT / "local_data"
 
 
+def _sync_up_if_configured(settings: LocalSettings, account_id: str) -> dict[str, Any] | None:
+    from scripts import up_bank
+
+    try:
+        outcome = up_bank.sync_all_sources(settings, account_id=account_id)
+    except Exception as exc:
+        logger.warning("Up Bank sync failed: %s", exc)
+        try:
+            up_bank.record_up_sync_error(settings.data_dir, str(exc))
+        except OSError:
+            logger.exception("Could not record Up Bank sync error")
+        return None
+    summary = outcome.get("up_sync")
+    return summary if isinstance(summary, dict) else None
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Watch a local folder for finance CSV/PDF files")
+    parser = argparse.ArgumentParser(
+        description="Watch a local folder for finance CSV/PDF files and sync Up Bank"
+    )
     parser.add_argument("--data-dir", type=Path, default=_default_data_dir())
     parser.add_argument("--household-id", default="home")
     parser.add_argument("--currency", default="AUD")
@@ -1192,6 +1349,18 @@ def main() -> int:
         default=None,
         help="JSON skeleton listing account folders to create under the data directory "
         "(default: account_folders.json)",
+    )
+    parser.add_argument(
+        "--up-sync-interval",
+        type=int,
+        default=300,
+        help="Seconds between automatic Up Bank API syncs when a token is configured "
+        "(0 disables; default: 300)",
+    )
+    parser.add_argument(
+        "--up-account-id",
+        default="up",
+        help="Account ID used for Up Bank API transactions (default: up)",
     )
     args = parser.parse_args()
 
@@ -1212,9 +1381,14 @@ def main() -> int:
         logger.info("Run summary: %s", pipeline.run_once())
         return 0
 
+    up_interval = max(0, args.up_sync_interval)
     logger.info("Watching %s every %d second(s)", settings.accounts_dir, args.interval)
+    next_up_sync = 0.0
     try:
         while True:
+            if up_interval and time.monotonic() >= next_up_sync:
+                next_up_sync = time.monotonic() + up_interval
+                _sync_up_if_configured(settings, args.up_account_id)
             summary = pipeline.run_once()
             if any(
                 summary[key]
