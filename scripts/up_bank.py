@@ -28,7 +28,7 @@ from scripts import google_drive
 from scripts.database_lock import DatabaseBusyError, exclusive_file_lock, open_database
 from scripts.ingestion_models import ParsedTransaction
 from scripts.local_ingestion import LocalDatabase, LocalSettings
-from scripts.transaction_categories import load_category_matcher
+from scripts.transaction_categories import load_category_matcher, normalize_category_id
 
 
 logger = logging.getLogger("finance-up-bank")
@@ -491,16 +491,21 @@ def _snapshot_value(value: Any) -> Any:
 def build_up_snapshot(
     settings: LocalSettings, *, updated_at: datetime | None = None
 ) -> dict[str, Any]:
+    if settings.database_path.exists():
+        LocalDatabase(settings).bootstrap()
     with open_database(settings.database_path, read_only=True) as connection:
         cursor = connection.execute(
             """
-            SELECT transaction_id, transaction_date, account_id, description,
-                   counterparty, category_input, category_id, transaction_type,
-                   amount, signed_amount, currency, status, source_system,
-                   source_record_id, loaded_at
-            FROM v_transactions
-            WHERE household_id = ? AND source_system = ?
-            ORDER BY transaction_date DESC, loaded_at DESC, transaction_id
+            SELECT v.transaction_id, v.transaction_date, v.account_id, v.description,
+                   v.counterparty, v.category_input, v.category_id,
+                   o.category_id AS category_override, v.transaction_type,
+                   v.amount, v.signed_amount, v.currency, v.status, v.source_system,
+                   v.source_record_id, v.loaded_at
+            FROM v_transactions v
+            LEFT JOIN transaction_category_overrides o
+              ON o.transaction_id = v.transaction_id
+            WHERE v.household_id = ? AND v.source_system = ?
+            ORDER BY v.transaction_date DESC, v.loaded_at DESC, v.transaction_id
             """,
             [settings.household_id, UP_SOURCE_SYSTEM],
         )
@@ -611,9 +616,39 @@ def record_drive_sync_state(
     _write_sync_state(data_dir, state)
 
 
+def _category_override_from_record(record: dict[str, Any]) -> str | None:
+    raw_override = record.get("category_override")
+    if raw_override is None:
+        return None
+    if not isinstance(raw_override, str):
+        raise ValueError("category_override is invalid")
+    if not raw_override.strip():
+        return None
+    try:
+        return normalize_category_id(raw_override)
+    except ValueError as exc:
+        raise ValueError("category_override is invalid") from exc
+
+
+def push_up_snapshot(
+    settings: LocalSettings,
+    *,
+    service: Any | None = None,
+    force: bool = False,
+) -> dict[str, Any] | None:
+    if not google_drive.drive_is_configured(settings.data_dir):
+        return None
+    result = sync_up_snapshot_to_drive(
+        settings, service=service, force=force
+    )
+    record_drive_sync_state(settings.data_dir, result)
+    return result
+
+
 def transaction_from_snapshot_record(record: Any) -> ParsedTransaction:
     if not isinstance(record, dict):
         raise ValueError("record must be an object")
+    _category_override_from_record(record)
     raw_date = record.get("transaction_date")
     if not isinstance(raw_date, str) or not raw_date.strip():
         raise ValueError("transaction_date is missing")
@@ -703,13 +738,18 @@ def sync_up_from_drive(
             "sha256": content_hash,
         }
     transactions: list[ParsedTransaction] = []
+    overrides_by_record_id: dict[str, str] = {}
     for record in snapshot.get("transactions") or []:
         try:
-            transactions.append(transaction_from_snapshot_record(record))
+            transaction = transaction_from_snapshot_record(record)
+            category_override = _category_override_from_record(record)
         except (TypeError, ValueError) as exc:
             raise UpBankError(
                 f"Google Drive Up snapshot contains an invalid transaction: {exc}"
             ) from exc
+        transactions.append(transaction)
+        if category_override is not None:
+            overrides_by_record_id[transaction.source_record_id] = category_override
     settings.ensure_directories()
     database = LocalDatabase(settings)
     database.bootstrap()
@@ -718,6 +758,10 @@ def sync_up_from_drive(
         parser_name=UP_PARSER_NAME,
         transactions=transactions,
         remove_missing=True,
+    )
+    override_changes = database.sync_api_category_overrides(
+        source_system=UP_SOURCE_SYSTEM,
+        overrides_by_record_id=overrides_by_record_id,
     )
     recategorized = 0
     if counts["inserted"] or counts["updated"] or counts["removed"]:
@@ -737,6 +781,7 @@ def sync_up_from_drive(
         "remote_transactions": len(transactions),
         "sha256": content_hash,
         "recategorized": recategorized,
+        "category_overrides": override_changes,
         **counts,
     }
 

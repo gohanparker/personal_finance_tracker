@@ -11,6 +11,7 @@ import duckdb
 from scripts.local_ingestion import (
     ACCOUNT_FOLDERS_ENV,
     DEFAULT_ACCOUNT_FOLDERS_PATH,
+    LocalDatabase,
     LocalIngestionPipeline,
     LocalSettings,
     account_folders_path,
@@ -451,6 +452,77 @@ class LocalIngestionTests(unittest.TestCase):
                 "SELECT category_id FROM v_transactions"
             ).fetchone()[0]
             self.assertEqual("groceries", category_id)
+
+    def test_manual_category_override_survives_recategorization_and_removal(self):
+        statement = self.account_file("statement.csv")
+        statement.write_text(
+            "Date,Description,Amount,Category\n"
+            "01/08/2026,Woolworths,-5.50,\n"
+            "02/08/2026,Corner Store,-3.00,my_custom_category\n",
+            encoding="utf-8",
+        )
+        self.pipeline.run_once()
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            ids = dict(
+                connection.execute(
+                    "SELECT description, transaction_id FROM v_transactions"
+                ).fetchall()
+            )
+        database = LocalDatabase(self.settings)
+        self.assertEqual(
+            2,
+            database.set_category_overrides(
+                [(ids["Woolworths"], "dining"), (ids["Corner Store"], "shopping")]
+            ),
+        )
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            categories = dict(
+                connection.execute(
+                    "SELECT description, category_id FROM v_transactions"
+                ).fetchall()
+            )
+        self.assertEqual(
+            {"Woolworths": "dining", "Corner Store": "shopping"}, categories
+        )
+
+        with self.assertRaises(ValueError):
+            database.set_category_overrides(
+                [(ids["Woolworths"], "travel"), ("missing-id", "travel")]
+            )
+        with self.assertRaises(ValueError):
+            database.set_category_overrides([(ids["Woolworths"], "Not Valid")])
+
+        self.settings.category_rules_path.write_text(
+            '{"rules":[{"name":"override-test","category_id":"housing",'
+            '"keywords":["woolworths","corner store"]}]}',
+            encoding="utf-8",
+        )
+        self.pipeline.run_once()
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            categories = dict(
+                connection.execute(
+                    "SELECT description, category_id FROM v_transactions"
+                ).fetchall()
+            )
+            override_rows = connection.execute(
+                "SELECT category_id FROM transaction_category_overrides"
+            ).fetchall()
+        self.assertEqual(
+            {"Woolworths": "dining", "Corner Store": "shopping"}, categories
+        )
+        self.assertEqual(
+            {"dining", "shopping"}, {row[0] for row in override_rows}
+        )
+
+        statement.unlink()
+        self.pipeline.run_once()
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            self.assertEqual(
+                0,
+                connection.execute(
+                    "SELECT COUNT(*) FROM transaction_category_overrides"
+                ).fetchone()[0],
+            )
 
 
 class AccountFolderSkeletonTests(unittest.TestCase):

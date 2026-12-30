@@ -12,6 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
+import duckdb
 from streamlit.testing.v1 import AppTest
 
 from scripts import google_drive, up_bank
@@ -325,6 +326,7 @@ class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
             "account_id",
             "description",
             "counterparty",
+            "category_id",
             "amount",
             "currency",
         }
@@ -334,6 +336,24 @@ class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
             if set(frame.value.columns) == drilldown_columns
         ]
         return frames[0] if frames else None
+
+    def drilldown_editor(self):
+        editors = [
+            editor
+            for editor in self.app.data_editor
+            if set(editor.value.columns)
+            == {
+                "transaction_date",
+                "account_id",
+                "description",
+                "counterparty",
+                "category_id",
+                "amount",
+                "currency",
+            }
+        ]
+        self.assertEqual(1, len(editors))
+        return editors[0]
 
     def select_chart_index(self, index: int) -> None:
         chart = self.category_chart()
@@ -378,6 +398,9 @@ class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
         assert frame is not None
         self.assertEqual(["Woolworths", "Coles"], frame["description"].tolist())
         self.assertEqual([30.0, 25.0], frame["amount"].astype(float).tolist())
+        editor = self.drilldown_editor()
+        self.assertEqual("fixed", editor.editing_mode)
+        self.assertEqual(["groceries", "groceries"], editor.value["category_id"].tolist())
 
         self.select_chart_index(1)
         frame = self.drilldown_frame()
@@ -388,6 +411,42 @@ class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
 
         self.clear_chart_selection()
         self.assertIsNone(self.drilldown_frame())
+
+    def test_reassign_category_from_drilldown_updates_chart_and_persists(self):
+        self.select_chart_index(0)
+        editor = self.drilldown_editor()
+        self.app.session_state[editor.key] = {
+            "edited_rows": {0: {"category_id": "dining"}},
+            "added_rows": [],
+            "deleted_rows": [],
+        }
+        self.app.run()
+        self.assertEqual(0, len(self.app.exception))
+        self.assertTrue(
+            any("Updated the category" in item.value for item in self.app.success)
+        )
+
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            categories = dict(
+                connection.execute(
+                    "SELECT description, category_id FROM v_transactions"
+                ).fetchall()
+            )
+        self.assertEqual("dining", categories["Woolworths"])
+        rows = self.chart_rows()
+        self.assertEqual(["dining", "groceries", "housing"], rows["category_id"].tolist())
+        self.assertEqual([50.0, 25.0, 15.0], rows["amount"].astype(float).tolist())
+        frame = self.drilldown_frame()
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(["Coles"], frame["description"].tolist())
+
+        self.pipeline.run_once()
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            category = connection.execute(
+                "SELECT category_id FROM v_transactions WHERE description = 'Woolworths'"
+            ).fetchone()[0]
+        self.assertEqual("dining", category)
 
     def test_clear_selection_button_resets_drilldown(self):
         self.select_chart_index(0)
@@ -746,6 +805,78 @@ class LocalDashboardDriveTests(unittest.TestCase):
         self.assertIn("Local Coffee", descriptions)
         self.assertIn("Drive Up Fresh", descriptions)
         self.assertNotIn("Local Old Up", descriptions)
+
+    def test_reassigning_drive_up_category_saves_and_uploads_override(self):
+        self.configure_drive()
+        snapshot = self.drive_snapshot()
+        uploads: list[dict] = []
+
+        def fake_upload(data_dir, payload, *, service=None):
+            uploads.append(payload)
+            return google_drive.DriveUploadResult(
+                file_id="drive-1",
+                sha256="c" * 64,
+                modified_time="2026-12-30T00:01:00Z",
+                created=False,
+            )
+
+        with mock.patch.object(
+            google_drive, "download_up_snapshot", return_value=snapshot
+        ), mock.patch.object(
+            google_drive, "upload_up_snapshot", side_effect=fake_upload
+        ):
+            app = self.start_app()
+            chart = [
+                item
+                for item in app.echarts_chart
+                if (item.key or "").startswith("finance_category_chart_")
+            ][0]
+            app.session_state[chart.key] = {
+                "selection": {
+                    "selected": [{"data_indices": [0]}],
+                    "areas": [],
+                }
+            }
+            app.run()
+            self.assertEqual(0, len(app.exception))
+            editors = [
+                editor
+                for editor in app.data_editor
+                if "category_id" in editor.value.columns
+                and "description" in editor.value.columns
+            ]
+            self.assertEqual(1, len(editors))
+            editor = editors[0]
+            row_index = editor.value["description"].tolist().index("Drive Up Fresh")
+            app.session_state[editor.key] = {
+                "edited_rows": {row_index: {"category_id": "dining"}},
+                "added_rows": [],
+                "deleted_rows": [],
+            }
+            app.run()
+            self.assertEqual(0, len(app.exception))
+
+        self.assertTrue(
+            any("Updated the category" in item.value for item in app.success)
+        )
+        self.assertEqual(1, len(uploads))
+        records = {
+            item["source_record_id"]: item for item in uploads[0]["transactions"]
+        }
+        self.assertEqual("dining", records["drive-up-1"]["category_override"])
+        self.assertEqual("dining", records["drive-up-1"]["category_id"])
+        with duckdb.connect(str(self.data_dir / "finance.duckdb"), read_only=True) as connection:
+            category = connection.execute(
+                "SELECT category_id FROM v_transactions "
+                "WHERE source_record_id = 'drive-up-1'"
+            ).fetchone()[0]
+            override = connection.execute(
+                "SELECT o.category_id FROM transaction_category_overrides o "
+                "JOIN transactions t USING (transaction_id) "
+                "WHERE t.source_record_id = 'drive-up-1'"
+            ).fetchone()[0]
+        self.assertEqual("dining", category)
+        self.assertEqual("dining", override)
 
     def test_dashboard_falls_back_to_local_up_rows_when_drive_unavailable(self):
         self.configure_drive()

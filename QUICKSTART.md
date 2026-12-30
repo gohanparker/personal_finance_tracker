@@ -142,6 +142,7 @@ powershell -ExecutionPolicy Bypass -File .\startup\stop-local.ps1
 
 ## Next steps
 
+- In **Overview**, click a spending category bar to see its transactions; edit the **Category** column to reassign any transaction.
 - Add bank statements by dropping CSV/PDF files into `local_data/accounts/<account>/`.
 - See [LOCAL_SETUP.md](LOCAL_SETUP.md) for account folders, categories, backups, Google Sheets export, Google Drive sync, and the full Up Bank sync details.
 - See [MOBILE_APP.md](MOBILE_APP.md) for the Android app and phone API.

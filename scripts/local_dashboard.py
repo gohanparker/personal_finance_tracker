@@ -15,15 +15,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import google_drive
-from scripts.database_lock import DatabaseBusyError, open_database
+from scripts import google_drive, up_bank
+from scripts.database_lock import DatabaseBusyError, exclusive_file_lock, open_database
 from scripts.date_presets import DATE_PRESETS, preset_range
 from scripts.local_accounts import Account, AccountError, AccountStore
 from scripts.local_ingestion import (
     ACCOUNTS_DIR_NAME,
+    LocalDatabase,
+    LocalSettings,
     account_folders_path,
     add_account_folder,
     load_account_folders,
+)
+from scripts.transaction_categories import (
+    DEFAULT_CATEGORY_RULES,
+    load_category_matcher,
 )
 from scripts.up_bank import UP_SOURCE_SYSTEM
 
@@ -46,7 +52,23 @@ CATEGORY_CHART_PREFIX = "finance_category_chart"
 CATEGORY_CHART_RESET_KEY = "finance_category_chart_reset"
 CATEGORY_CHART_CONTEXT_KEY = "finance_category_chart_context"
 CATEGORY_CHART_LAST_INDICES_KEY = "finance_category_chart_last_indices"
+CATEGORY_EDITOR_VERSION_KEY = "finance_category_editor_version"
+CATEGORY_FLASH_KEY = "finance_category_flash"
 TRANSACTION_COLUMNS = [
+    "transaction_id",
+    "source_record_id",
+    "transaction_date",
+    "account_id",
+    "description",
+    "counterparty",
+    "category_id",
+    "transaction_type",
+    "amount",
+    "signed_amount",
+    "currency",
+    "source_system",
+]
+TRANSACTION_DISPLAY_COLUMNS = [
     "transaction_date",
     "account_id",
     "description",
@@ -325,7 +347,12 @@ def _normalise_transactions(frame: pd.DataFrame | None) -> pd.DataFrame:
     return normalised
 
 
-def _transactions_from_up_snapshot(snapshot: dict) -> pd.DataFrame:
+def _transactions_from_up_snapshot(
+    snapshot: dict,
+    *,
+    local_up_ids: dict[str, str] | None = None,
+    local_up_overrides: dict[str, str] | None = None,
+) -> pd.DataFrame:
     records = snapshot.get("transactions") if isinstance(snapshot, dict) else None
     if not isinstance(records, list) or not records:
         return _empty_frame(TRANSACTION_COLUMNS)
@@ -342,7 +369,87 @@ def _transactions_from_up_snapshot(snapshot: dict) -> pd.DataFrame:
             transaction_types == "income",
             -amounts.where(transaction_types == "expense", 0.0),
         )
+    local_up_ids = local_up_ids or {}
+    local_up_overrides = local_up_overrides or {}
+    if "source_record_id" not in frame.columns:
+        frame["source_record_id"] = None
+
+    def effective_category(row: pd.Series):
+        record_id = row.get("source_record_id")
+        record_key = str(record_id) if record_id is not None and pd.notna(record_id) else ""
+        if record_key in local_up_overrides:
+            return local_up_overrides[record_key]
+        remote_override = row.get("category_override")
+        if isinstance(remote_override, str) and remote_override.strip():
+            return remote_override.strip().lower()
+        return row.get("category_id")
+
+    frame["category_id"] = frame.apply(effective_category, axis=1)
+    if local_up_ids:
+        frame["transaction_id"] = [
+            local_up_ids.get(
+                str(record_id) if record_id is not None and pd.notna(record_id) else "",
+                transaction_id,
+            )
+            for record_id, transaction_id in zip(
+                frame["source_record_id"],
+                frame["transaction_id"] if "transaction_id" in frame.columns else [None] * len(frame),
+            )
+        ]
     return _normalise_transactions(frame)
+
+
+def _category_options(transactions: pd.DataFrame, data_dir: Path) -> list[str]:
+    categories: set[str] = {
+        str(value).strip().lower()
+        for value in transactions.get("category_id", pd.Series(dtype=object)).dropna()
+        if str(value).strip()
+    }
+    for rule in DEFAULT_CATEGORY_RULES["rules"]:
+        category_id = rule.get("category_id")
+        if isinstance(category_id, str) and category_id.strip():
+            categories.add(category_id.strip().lower())
+    try:
+        matcher = load_category_matcher(data_dir / "category_rules.json")
+    except (OSError, ValueError):
+        pass
+    else:
+        categories.update(rule.category_id for rule in matcher.rules)
+    categories.update({"transfers", "other_income", "uncategorized"})
+    return sorted(categories)
+
+
+def _category_editor_key(
+    category: str, transaction_ids: list[str], version: int
+) -> str:
+    digest = hashlib.sha256("\n".join(transaction_ids).encode("utf-8")).hexdigest()[:12]
+    return f"finance_category_editor_{category}_{digest}_{version}"
+
+
+def _save_category_changes(changes: list[tuple[str, str]]) -> tuple[int, str | None]:
+    settings = LocalSettings(data_dir=DATA_DIR)
+    changed = 0
+    drive_warning: str | None = None
+    with exclusive_file_lock(
+        DATA_DIR / up_bank.UP_SYNC_LOCK_FILE_NAME,
+        timeout=up_bank.UP_SYNC_LOCK_TIMEOUT_SECONDS,
+    ):
+        changed = LocalDatabase(settings).set_category_overrides(changes)
+        if google_drive.drive_is_configured(DATA_DIR):
+            try:
+                result = up_bank.push_up_snapshot(settings)
+                if result is None:
+                    raise RuntimeError("Google Drive is not configured.")
+            except Exception as exc:
+                message = " ".join(str(exc).split())[:240] or "Google Drive sync failed."
+                drive_warning = message
+    try:
+        from scripts.sheets_export import export_if_configured
+
+        export_if_configured(DATA_DIR)
+    except Exception:
+        pass
+    return changed, drive_warning
 
 
 def _filter_values_from_transactions(transactions: pd.DataFrame):
@@ -372,18 +479,46 @@ def _filter_values_from_transactions(transactions: pd.DataFrame):
 def load_dashboard_data(database_path: str, data_dir: str):
     transactions = _empty_frame(TRANSACTION_COLUMNS)
     imports = _empty_frame(IMPORT_COLUMNS)
+    local_up_ids: dict[str, str] = {}
+    local_up_overrides: dict[str, str] = {}
     database = Path(database_path)
     if database.exists():
         with open_database(database, read_only=True) as connection:
             transactions = connection.execute(
                 """
                 SELECT
-                  transaction_date, account_id, description, counterparty, category_id,
-                  transaction_type, amount, signed_amount, currency, source_system
+                  transaction_id, source_record_id, transaction_date, account_id,
+                  description, counterparty, category_id, transaction_type, amount,
+                  signed_amount, currency, source_system
                 FROM v_transactions
                 ORDER BY transaction_date DESC, loaded_at DESC
                 """
             ).fetchdf()
+            try:
+                up_rows = connection.execute(
+                    """
+                    SELECT t.source_record_id, t.transaction_id, o.category_id
+                    FROM transactions t
+                    LEFT JOIN transaction_category_overrides o
+                      ON o.transaction_id = t.transaction_id
+                    WHERE t.source_system = ? AND t.source_record_id IS NOT NULL
+                    """,
+                    [UP_SOURCE_SYSTEM],
+                ).fetchall()
+            except duckdb.Error:
+                up_rows = connection.execute(
+                    """
+                    SELECT source_record_id, transaction_id, NULL
+                    FROM transactions
+                    WHERE source_system = ? AND source_record_id IS NOT NULL
+                    """,
+                    [UP_SOURCE_SYSTEM],
+                ).fetchall()
+            for source_record_id, transaction_id, override_category in up_rows:
+                record_key = str(source_record_id)
+                local_up_ids[record_key] = str(transaction_id)
+                if override_category is not None and str(override_category).strip():
+                    local_up_overrides[record_key] = str(override_category).strip().lower()
             imports = connection.execute(
                 """
                 SELECT
@@ -423,7 +558,11 @@ def load_dashboard_data(database_path: str, data_dir: str):
                     "updated_at": None,
                 }
             else:
-                remote_up = _transactions_from_up_snapshot(snapshot)
+                remote_up = _transactions_from_up_snapshot(
+                    snapshot,
+                    local_up_ids=local_up_ids,
+                    local_up_overrides=local_up_overrides,
+                )
                 if transactions.empty:
                     local_non_up = transactions
                 else:
@@ -545,6 +684,16 @@ overview_tab, transactions_tab, imports_tab, accounts_tab = st.tabs(
 )
 
 with overview_tab:
+    flash = st.session_state.pop(CATEGORY_FLASH_KEY, None)
+    if isinstance(flash, tuple) and len(flash) == 2:
+        flash_kind, flash_message = flash
+        if flash_kind == "error":
+            st.error(flash_message)
+        elif flash_kind == "warning":
+            st.warning(flash_message)
+        else:
+            st.success(flash_message)
+
     income = filtered.loc[filtered["transaction_type"] == "income", "amount"].sum()
     expenses = filtered.loc[filtered["transaction_type"] == "expense", "amount"].sum()
     net = income - expenses
@@ -662,22 +811,89 @@ with overview_tab:
                     use_container_width=True,
                     on_click=_clear_category_drilldown,
                 )
-                st.dataframe(
-                    category_transactions[
-                        [
-                            "transaction_date",
-                            "account_id",
-                            "description",
-                            "counterparty",
-                            "amount",
-                            "currency",
-                        ]
-                    ],
-                    hide_index=True,
+                st.caption(
+                    "Change a row's **Category** to move it to a different category."
                 )
+                editor_columns = [
+                    "transaction_date",
+                    "account_id",
+                    "description",
+                    "counterparty",
+                    "category_id",
+                    "amount",
+                    "currency",
+                ]
+                editor_data = category_transactions[editor_columns].reset_index(drop=True)
+                transaction_ids = (
+                    category_transactions["transaction_id"].astype(str).tolist()
+                )
+                try:
+                    editor_version = int(
+                        st.session_state.get(CATEGORY_EDITOR_VERSION_KEY, 0) or 0
+                    )
+                except (TypeError, ValueError):
+                    editor_version = 0
+                editor_key = _category_editor_key(
+                    selected_category, transaction_ids, editor_version
+                )
+                reassign_options = _category_options(all_transactions, DATA_DIR)
+                if selected_category not in reassign_options:
+                    reassign_options = sorted([*reassign_options, selected_category])
+                edited_data = st.data_editor(
+                    editor_data,
+                    key=editor_key,
+                    hide_index=True,
+                    disabled=[column for column in editor_columns if column != "category_id"],
+                    column_config={
+                        "category_id": st.column_config.SelectboxColumn(
+                            "Category",
+                            options=reassign_options,
+                            required=True,
+                            help="Choose a different category to move this transaction.",
+                        )
+                    },
+                    num_rows="fixed",
+                )
+                changes: list[tuple[str, str]] = []
+                if isinstance(edited_data, pd.DataFrame):
+                    for position in range(min(len(editor_data), len(edited_data))):
+                        raw_new = edited_data.iloc[position].get("category_id")
+                        new_category = (
+                            str(raw_new).strip().lower() if pd.notna(raw_new) else ""
+                        )
+                        original_category = (
+                            str(editor_data.iloc[position]["category_id"]).strip().lower()
+                        )
+                        if new_category and new_category != original_category:
+                            changes.append((transaction_ids[position], new_category))
+                if changes:
+                    try:
+                        changed_count, drive_warning = _save_category_changes(changes)
+                    except Exception as exc:
+                        message = " ".join(str(exc).split())[:240] or "Could not save."
+                        st.session_state[CATEGORY_FLASH_KEY] = (
+                            "error",
+                            f"Could not update category: {message}",
+                        )
+                    else:
+                        noun = "transaction" if changed_count == 1 else "transactions"
+                        if drive_warning:
+                            st.session_state[CATEGORY_FLASH_KEY] = (
+                                "warning",
+                                f"Saved {changed_count} {noun} locally, but Google Drive "
+                                f"sync failed: {drive_warning}",
+                            )
+                        else:
+                            st.session_state[CATEGORY_FLASH_KEY] = (
+                                "success",
+                                f"Updated the category for {changed_count} {noun}.",
+                            )
+                    st.session_state[CATEGORY_EDITOR_VERSION_KEY] = editor_version + 1
+                    st.cache_data.clear()
+                    st.rerun()
 
 with transactions_tab:
-    st.dataframe(filtered, hide_index=True)
+    st.dataframe(filtered[TRANSACTION_DISPLAY_COLUMNS], hide_index=True)
 
 with imports_tab:
     processed_count = int((imports["status"] == "processed").sum()) if not imports.empty else 0

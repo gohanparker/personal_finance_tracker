@@ -16,7 +16,7 @@ from unittest import mock
 import duckdb
 
 from scripts import up_bank
-from scripts.local_ingestion import LocalSettings, _sync_up_if_configured
+from scripts.local_ingestion import LocalDatabase, LocalSettings, _sync_up_if_configured
 from scripts.up_bank import (
     UP_API_BASE_URL,
     UP_TOKEN_ENV,
@@ -698,6 +698,145 @@ class UpDriveSnapshotTests(unittest.TestCase):
         self.assertEqual("AUD", groceries["currency"])
         self.assertEqual("up", groceries["account_id"])
         self.assertIsInstance(groceries["transaction_id"], str)
+
+    def test_manual_category_override_survives_up_sync_and_round_trips_drive(self):
+        source = LocalSettings(
+            data_dir=Path(self.temp_dir.name) / "source", household_id="home"
+        )
+        target_dir = Path(self.temp_dir.name) / "target"
+        now = datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc)
+        sync_up_bank(
+            source,
+            client=FakeUpClient(
+                [up_resource("tx-1", cents=-1000, description="Woolworths")]
+            ),
+            now=now,
+        )
+        with duckdb.connect(str(source.database_path), read_only=True) as connection:
+            transaction_id = connection.execute(
+                "SELECT transaction_id FROM v_transactions"
+            ).fetchone()[0]
+        self.assertEqual(
+            1,
+            LocalDatabase(source).set_category_overrides(
+                [(transaction_id, "dining")]
+            ),
+        )
+        sync_up_bank(
+            source,
+            client=FakeUpClient(
+                [
+                    up_resource(
+                        "tx-1",
+                        cents=-1200,
+                        description="Woolworths Metro",
+                    )
+                ]
+            ),
+            now=now + timedelta(minutes=1),
+        )
+        with duckdb.connect(str(source.database_path), read_only=True) as connection:
+            self.assertEqual(
+                "dining",
+                connection.execute(
+                    "SELECT category_id FROM v_transactions"
+                ).fetchone()[0],
+            )
+
+        snapshot = up_bank.build_up_snapshot(
+            source, updated_at=now + timedelta(minutes=2)
+        )
+        record = snapshot["transactions"][0]
+        self.assertEqual("dining", record["category_override"])
+        self.assertEqual("dining", record["category_id"])
+
+        self.configure_drive(target_dir)
+        target = LocalSettings(data_dir=target_dir, household_id="home")
+        with mock.patch.object(
+            up_bank.google_drive, "download_up_snapshot", return_value=snapshot
+        ):
+            first = up_bank.sync_up_from_drive(
+                target, now=now + timedelta(minutes=3)
+            )
+        self.assertTrue(first["synced"])
+        self.assertEqual(1, first["category_overrides"])
+        with duckdb.connect(str(target.database_path), read_only=True) as connection:
+            self.assertEqual(
+                [("tx-1", "dining")],
+                connection.execute(
+                    "SELECT source_record_id, category_id FROM v_transactions"
+                ).fetchall(),
+            )
+            self.assertEqual(
+                [("dining",)],
+                connection.execute(
+                    "SELECT category_id FROM transaction_category_overrides"
+                ).fetchall(),
+            )
+        target_database = LocalDatabase(target)
+        matcher = up_bank.load_category_matcher(target.category_rules_path)
+        target_database.recategorize_transactions(matcher)
+        with duckdb.connect(str(target.database_path), read_only=True) as connection:
+            self.assertEqual(
+                "dining",
+                connection.execute(
+                    "SELECT category_id FROM v_transactions"
+                ).fetchone()[0],
+            )
+
+        self.assertEqual(
+            1,
+            LocalDatabase(source).set_category_overrides(
+                [(transaction_id, "shopping")]
+            ),
+        )
+        updated_snapshot = up_bank.build_up_snapshot(
+            source, updated_at=now + timedelta(minutes=4)
+        )
+        with mock.patch.object(
+            up_bank.google_drive,
+            "download_up_snapshot",
+            return_value=updated_snapshot,
+        ):
+            second = up_bank.sync_up_from_drive(
+                target, now=now + timedelta(minutes=5)
+            )
+        self.assertTrue(second["synced"])
+        with duckdb.connect(str(target.database_path), read_only=True) as connection:
+            self.assertEqual(
+                "shopping",
+                connection.execute(
+                    "SELECT category_id FROM v_transactions"
+                ).fetchone()[0],
+            )
+
+    def test_sync_up_from_drive_rejects_invalid_category_override(self):
+        snapshot = {
+            "schema_version": 1,
+            "household_id": "home",
+            "source_system": "up_api",
+            "updated_at": "2026-12-02T00:00:00Z",
+            "transactions": [
+                {
+                    "source_record_id": "tx-1",
+                    "transaction_date": "2026-12-01",
+                    "account_id": "up",
+                    "description": "Woolworths",
+                    "amount": "10.00",
+                    "transaction_type": "expense",
+                    "currency": "AUD",
+                    "category_override": "Not Valid",
+                }
+            ],
+        }
+        self.configure_drive()
+        with mock.patch.object(
+            up_bank.google_drive, "download_up_snapshot", return_value=snapshot
+        ):
+            with self.assertRaises(UpBankError) as context:
+                up_bank.sync_up_from_drive(self.settings)
+
+        self.assertIn("category_override", str(context.exception))
 
     def test_up_sync_uploads_snapshot_and_skips_unchanged_uploads(self):
         self.configure_drive()

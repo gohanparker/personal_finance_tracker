@@ -24,6 +24,7 @@ from scripts.transaction_categories import (
     CategoryMatcher,
     ensure_category_rules_file,
     load_category_matcher,
+    normalize_category_id,
 )
 
 
@@ -274,6 +275,12 @@ class LocalDatabase:
                   updated_at TIMESTAMPTZ NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS transaction_category_overrides (
+                  transaction_id VARCHAR PRIMARY KEY,
+                  category_id VARCHAR NOT NULL,
+                  updated_at TIMESTAMPTZ NOT NULL
+                );
+
                 CREATE OR REPLACE VIEW v_transactions AS
                 SELECT
                   transactions.*,
@@ -284,12 +291,14 @@ class LocalDatabase:
                   END AS signed_amount,
                   DATE_TRUNC('month', transactions.transaction_date)::DATE AS transaction_month,
                   COALESCE(
+                    transaction_category_overrides.category_id,
                     NULLIF(transactions.category_input, ''),
                     transaction_category_assignments.category_id,
                     'uncategorized'
                   ) AS category_id
                 FROM transactions
-                LEFT JOIN transaction_category_assignments USING (transaction_id);
+                LEFT JOIN transaction_category_assignments USING (transaction_id)
+                LEFT JOIN transaction_category_overrides USING (transaction_id);
 
                 CREATE OR REPLACE VIEW mart_monthly_cashflow AS
                 SELECT
@@ -374,6 +383,12 @@ class LocalDatabase:
                     WHERE transaction_id NOT IN (SELECT transaction_id FROM transactions)
                     """
                 )
+                connection.execute(
+                    """
+                    DELETE FROM transaction_category_overrides
+                    WHERE transaction_id NOT IN (SELECT transaction_id FROM transactions)
+                    """
+                )
                 rows = connection.execute(
                     """
                     SELECT
@@ -429,6 +444,108 @@ class LocalDatabase:
                 raise
         return changed
 
+    def set_category_overrides(self, updates: Iterable[tuple[str, str]]) -> int:
+        normalized: dict[str, str] = {}
+        for transaction_id, category_id in updates:
+            if not isinstance(transaction_id, str) or not transaction_id.strip():
+                raise ValueError("transaction_id is required")
+            normalized[transaction_id.strip()] = normalize_category_id(category_id)
+        if not normalized:
+            return 0
+
+        self.bootstrap()
+        now = datetime.now(timezone.utc)
+        with self._connect() as connection:
+            connection.begin()
+            try:
+                transaction_ids = list(normalized)
+                placeholders = ", ".join("?" for _ in transaction_ids)
+                rows = connection.execute(
+                    f"""
+                    SELECT transaction_id
+                    FROM transactions
+                    WHERE household_id = ? AND transaction_id IN ({placeholders})
+                    """,
+                    [self.settings.household_id, *transaction_ids],
+                ).fetchall()
+                found = {str(row[0]) for row in rows}
+                missing = sorted(set(normalized) - found)
+                if missing:
+                    raise ValueError(
+                        "Transaction not found in this household: "
+                        + ", ".join(missing[:3])
+                    )
+                for transaction_id, category_id in normalized.items():
+                    connection.execute(
+                        """
+                        INSERT OR REPLACE INTO transaction_category_overrides
+                        VALUES (?, ?, ?)
+                        """,
+                        [transaction_id, category_id, now],
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return len(normalized)
+
+    def sync_api_category_overrides(
+        self,
+        *,
+        source_system: str,
+        overrides_by_record_id: dict[str, str],
+    ) -> int:
+        validated: dict[str, str] = {}
+        for record_id, category_id in overrides_by_record_id.items():
+            if not isinstance(record_id, str) or not record_id.strip():
+                raise ValueError("source_record_id is required")
+            validated[record_id.strip()] = normalize_category_id(category_id)
+
+        self.bootstrap()
+        now = datetime.now(timezone.utc)
+        changed = 0
+        with self._connect() as connection:
+            connection.begin()
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT t.transaction_id, t.source_record_id, o.category_id
+                    FROM transactions t
+                    LEFT JOIN transaction_category_overrides o
+                      ON o.transaction_id = t.transaction_id
+                    WHERE t.household_id = ? AND t.source_system = ?
+                    """,
+                    [self.settings.household_id, source_system],
+                ).fetchall()
+                for transaction_id, source_record_id, current_category in rows:
+                    desired = (
+                        validated.get(str(source_record_id))
+                        if source_record_id is not None
+                        else None
+                    )
+                    if desired is None:
+                        if current_category is not None:
+                            connection.execute(
+                                "DELETE FROM transaction_category_overrides "
+                                "WHERE transaction_id = ?",
+                                [transaction_id],
+                            )
+                            changed += 1
+                    elif current_category != desired:
+                        connection.execute(
+                            """
+                            INSERT OR REPLACE INTO transaction_category_overrides
+                            VALUES (?, ?, ?)
+                            """,
+                            [transaction_id, desired, now],
+                        )
+                        changed += 1
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return changed
+
     def upsert_manual_transaction(self, entry: dict[str, Any]) -> None:
         now = datetime.now(timezone.utc)
         with self._connect() as connection:
@@ -440,6 +557,10 @@ class LocalDatabase:
                 )
                 connection.execute(
                     "DELETE FROM transaction_category_assignments WHERE transaction_id = ?",
+                    [entry["transaction_id"]],
+                )
+                connection.execute(
+                    "DELETE FROM transaction_category_overrides WHERE transaction_id = ?",
                     [entry["transaction_id"]],
                 )
                 connection.execute(
@@ -532,6 +653,12 @@ class LocalDatabase:
                             "DELETE FROM transaction_category_assignments WHERE transaction_id = ?",
                             [old_id],
                         )
+                        if old_id != transaction_id:
+                            connection.execute(
+                                "DELETE FROM transaction_category_overrides "
+                                "WHERE transaction_id = ?",
+                                [old_id],
+                            )
                         counts["updated"] += 1
                     else:
                         connection.execute(
@@ -581,6 +708,11 @@ class LocalDatabase:
                         )
                         connection.execute(
                             "DELETE FROM transaction_category_assignments WHERE transaction_id = ?",
+                            [old_id],
+                        )
+                        connection.execute(
+                            "DELETE FROM transaction_category_overrides "
+                            "WHERE transaction_id = ?",
                             [old_id],
                         )
                         counts["removed"] += 1

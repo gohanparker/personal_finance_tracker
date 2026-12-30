@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any
 
 
+CATEGORY_ID_MAX_LENGTH = 60
+CATEGORY_ID_PATTERN = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*$")
+
 DEFAULT_CATEGORY_RULES = {
     "version": 1,
     "rules": [
@@ -204,6 +207,19 @@ class CategoryMatcher:
         if transaction_type == "income":
             return CategoryMatch("other_income", "transaction_type_income")
         return CategoryMatch("uncategorized", "no_match")
+
+
+def normalize_category_id(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("category must be a lowercase slug")
+    category = value.strip().lower()
+    if not category:
+        raise ValueError("category is required")
+    if len(category) > CATEGORY_ID_MAX_LENGTH or not CATEGORY_ID_PATTERN.fullmatch(
+        category
+    ):
+        raise ValueError("category must be a lowercase slug")
+    return category
 
 
 def ensure_category_rules_file(path: Path) -> None:

@@ -178,6 +178,8 @@ Transactions without a category supplied by the source file are categorized from
 
 The editable rules are stored in `local_data/category_rules.json`. Each rule has a name, a `category_id`, and one or more description keywords. The watcher reloads this file every cycle, so saving a rule change automatically recategorizes existing transactions and refreshes Google Sheets. A category explicitly supplied in a CSV always takes precedence over an inferred category. Statement files are not modified or reparsed when category rules change.
 
+You can also override a category manually. In the dashboard, click a spending category bar to open its transaction drilldown, then change the **Category** cell for a transaction to move it to another category. Manual overrides take precedence over CSV categories and keyword rules, survive watcher recategorization and Up sync, and update the charts immediately. For Up transactions, overrides are stored in the Google Drive snapshot as well, so other computers using the same Drive folder receive them.
+
 ## Backups and privacy
 
 All transaction data and extracted statement content remain on this computer. Back up the entire `local_data` folder periodically. Do not store banking passwords, card CVVs, identity documents, or encryption passwords in the folder.
