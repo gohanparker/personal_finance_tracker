@@ -12,14 +12,6 @@ ingestion_placeholder.tmp
 local_data/
 amex_statements/
 
-# Android app
-android/.gradle/
-android/.kotlin/
-android/.idea/
-android/build/
-android/app/build/
-android/local.properties
-android/captures/
 *.apk
 *.aab
 *.keystore

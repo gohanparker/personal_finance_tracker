@@ -108,29 +108,29 @@ Alternative: keep the API bound to loopback with `$env:FINANCE_API_HOST = '127.0
 
 ## Build and install the APK
 
-The Android project lives in `android/`. It uses Kotlin 2.0.21, Jetpack Compose (Material 3), Room 2.6.1, DataStore, WorkManager, and OkHttp; `minSdk` is 26 (Android 8.0) and `targetSdk` is 35.
+The Android project is maintained in the adjacent `personal_finance_tracker_android` repository. It uses Kotlin 2.0.21, Jetpack Compose (Material 3), Room 2.6.1, DataStore, WorkManager, and OkHttp; `minSdk` is 26 (Android 8.0) and `targetSdk` is 35. Run the following commands from the Android repository root.
 
 Prerequisites on the build machine:
 
 - JDK 17 or newer (this machine uses JDK 22 with Java 17 bytecode target).
-- Android SDK with platform `android-35` and build-tools `35.0.0`. On this machine the SDK is at `%LOCALAPPDATA%\Android\Sdk` and `android\local.properties` points at it. On another machine, edit `android\local.properties` (`sdk.dir=...`) or set `ANDROID_HOME`.
+- Android SDK with platform `android-35` and build-tools `35.0.0`. On this machine the SDK is at `%LOCALAPPDATA%\Android\Sdk`. Create `local.properties` (`sdk.dir=...`) in the Android repository root or set `ANDROID_HOME`.
 
 Build and run unit tests:
 
 ```powershell
-cd android
+cd personal_finance_tracker_android
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 .\gradlew.bat testDebugUnitTest assembleDebug
 ```
 
-The debug APK is written to `android\app\build\outputs\apk\debug\app-debug.apk`.
+The debug APK is written to `app\build\outputs\apk\debug\app-debug.apk`.
 
 ### Install on the phone
 
 Easiest over USB with developer options and USB debugging enabled:
 
 ```powershell
-& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r .\android\app\build\outputs\apk\debug\app-debug.apk
+& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r .\app\build\outputs\apk\debug\app-debug.apk
 ```
 
 Or copy `app-debug.apk` to the phone (for example via USB storage or a file transfer) and open it on the phone, allowing "Install unknown apps" for the file manager. This is a debug-signed APK intended for personal sideloading; build a signed release variant if you want to distribute it more widely.
