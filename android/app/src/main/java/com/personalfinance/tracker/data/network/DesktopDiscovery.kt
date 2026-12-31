@@ -62,13 +62,17 @@ class DesktopDiscovery(
     private val timeoutMillis: Long = 2_500L,
     private val targetsProvider: (Int) -> List<InetSocketAddress> = ::defaultProbeTargets,
 ) {
-    suspend fun discover(): DiscoveredDesktop? = withContext(Dispatchers.IO) { discoverBlocking() }
+    suspend fun discover(): DiscoveredDesktop? = discoverAll().firstOrNull()
 
-    private fun discoverBlocking(): DiscoveredDesktop? {
+    suspend fun discoverAll(): List<DiscoveredDesktop> = withContext(Dispatchers.IO) {
+        discoverAllBlocking()
+    }
+
+    private fun discoverAllBlocking(): List<DiscoveredDesktop> {
         val socket = try {
             DatagramSocket(null)
         } catch (exc: Exception) {
-            return null
+            return emptyList()
         }
         try {
             socket.reuseAddress = true
@@ -77,14 +81,15 @@ class DesktopDiscovery(
             socket.soTimeout = RECEIVE_POLL_MILLIS
             val request = DiscoveryProtocol.REQUEST.toByteArray(Charsets.UTF_8)
             val targets = targetsProvider(port)
-            if (targets.isEmpty()) return null
+            if (targets.isEmpty()) return emptyList()
             val deadline = System.currentTimeMillis() + timeoutMillis
             var nextSendAt = 0L
             var sends = 0
             val buffer = ByteArray(1024)
+            val discovered = LinkedHashMap<String, DiscoveredDesktop>()
             while (true) {
                 val now = System.currentTimeMillis()
-                if (now >= deadline) return null
+                if (now >= deadline) return discovered.values.toList()
                 if (sends < MAX_SENDS && (sends == 0 || now >= nextSendAt)) {
                     for (target in targets) {
                         try {
@@ -102,15 +107,15 @@ class DesktopDiscovery(
                 } catch (exc: SocketTimeoutException) {
                     continue
                 } catch (exc: IOException) {
-                    return null
+                    return discovered.values.toList()
                 }
                 val body = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
                 val host = packet.address?.hostAddress ?: continue
                 val result = DiscoveryProtocol.parseResponse(body, host)
-                if (result != null) return result
+                if (result != null) discovered.putIfAbsent(result.url, result)
             }
         } catch (exc: Exception) {
-            return null
+            return emptyList()
         } finally {
             try {
                 socket.close()

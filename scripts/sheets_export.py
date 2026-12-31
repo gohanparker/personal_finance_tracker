@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.database_lock import open_database
+from scripts.local_ingestion import LocalSettings
 
 
 logger = logging.getLogger("finance-sheets-export")
@@ -120,7 +121,7 @@ def export_to_sheets(data_dir: Path, service: Any | None = None) -> str:
         service = _build_service(credentials)
 
     _ensure_worksheets(service, spreadsheet_id)
-    tables = read_export_tables(data_dir / "finance.duckdb")
+    tables = read_export_tables(LocalSettings(data_dir=data_dir).database_path)
     values_api = service.spreadsheets().values()
     for title, values in tables.items():
         values_api.clear(

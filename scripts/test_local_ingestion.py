@@ -5,11 +5,13 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import duckdb
 
 from scripts.local_ingestion import (
     ACCOUNT_FOLDERS_ENV,
+    DATABASE_PATH_ENV,
     DEFAULT_ACCOUNT_FOLDERS_PATH,
     LocalDatabase,
     LocalIngestionPipeline,
@@ -42,6 +44,21 @@ class LocalIngestionTests(unittest.TestCase):
         account_dir = self.settings.accounts_dir / account
         account_dir.mkdir(parents=True, exist_ok=True)
         return account_dir / name
+
+    def test_database_sync_config_keeps_database_local_and_sets_remote_copy(self):
+        shared_dir = self.data_dir.parent / "shared-database"
+        shared_dir.mkdir(parents=True)
+        shared_database = shared_dir / "finance.duckdb"
+        sync_config = self.data_dir / "database-sync.json"
+        sync_config.write_text(
+            json.dumps({"remote_path": str(shared_database)}),
+            encoding="utf-8",
+        )
+
+        settings = LocalSettings(data_dir=self.data_dir)
+
+        self.assertEqual(self.data_dir / "finance.duckdb", settings.database_path)
+        self.assertEqual(shared_database.resolve(), settings.remote_database_path)
 
     def test_valid_file_populates_database_and_stays_in_accounts(self):
         statement = self.account_file("statement.csv")
@@ -108,13 +125,27 @@ class LocalIngestionTests(unittest.TestCase):
         self.assertEqual(1, result["removed"])
         with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
             self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
-            self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM inbox_files").fetchone()[0])
+            self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM inbox_file_sources").fetchone()[0])
             self.assertEqual(
                 1,
                 connection.execute(
                     "SELECT COUNT(*) FROM ingestion_files WHERE status = 'removed'"
                 ).fetchone()[0],
             )
+
+    def test_another_computers_missing_statement_does_not_remove_transactions(self):
+        statement = self.account_file("statement.csv")
+        statement.write_text(VALID_CSV, encoding="utf-8")
+        shared_database = self.settings.database_path
+        with patch.dict(os.environ, {DATABASE_PATH_ENV: str(shared_database)}):
+            self.pipeline.run_once()
+            other_settings = LocalSettings(data_dir=self.data_dir.parent / "other-computer")
+            other_pipeline = LocalIngestionPipeline(other_settings)
+            other_pipeline.run_once()
+
+        with duckdb.connect(str(shared_database), read_only=True) as connection:
+            self.assertEqual(2, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
+            self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM inbox_file_sources").fetchone()[0])
 
     def test_changing_file_replaces_its_transactions(self):
         statement = self.account_file("statement.csv")
@@ -151,7 +182,7 @@ class LocalIngestionTests(unittest.TestCase):
             self.assertEqual(
                 "processed",
                 connection.execute(
-                    "SELECT status FROM inbox_files WHERE file_name = 'everyday/copy.csv'"
+                    "SELECT status FROM inbox_file_sources WHERE file_name = 'everyday/copy.csv'"
                 ).fetchone()[0],
             )
             source_uri = connection.execute(
@@ -186,7 +217,7 @@ class LocalIngestionTests(unittest.TestCase):
         with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
             self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
             error_code = connection.execute(
-                "SELECT error_code FROM inbox_files WHERE source_path = ?",
+                "SELECT error_code FROM inbox_file_sources WHERE source_path = ?",
                 [str(statement.resolve())],
             ).fetchone()[0]
             self.assertEqual("missing_account_folder", error_code)
@@ -240,7 +271,7 @@ class LocalIngestionTests(unittest.TestCase):
             account_id = connection.execute(
                 "SELECT DISTINCT account_id FROM transactions"
             ).fetchone()[0]
-            file_name = connection.execute("SELECT file_name FROM inbox_files").fetchone()[0]
+            file_name = connection.execute("SELECT file_name FROM inbox_file_sources").fetchone()[0]
             self.assertEqual("amex_platinum", account_id)
             self.assertEqual("Amex Platinum/statement.csv", file_name)
 
@@ -523,6 +554,64 @@ class LocalIngestionTests(unittest.TestCase):
                     "SELECT COUNT(*) FROM transaction_category_overrides"
                 ).fetchone()[0],
             )
+
+    def test_manual_category_override_updates_all_transactions_for_vendor(self):
+        statement = self.account_file("statement.csv")
+        statement.write_text(
+            "Date,Description,Counterparty,Amount\n"
+            "01/08/2026,Card payment,Woolworths,-5.50\n"
+            "02/08/2026,Online order,woolworths,-6.20\n"
+            "03/08/2026,Corner Store,,-3.00\n"
+            "04/08/2026,corner store,,-4.00\n"
+            "05/08/2026,Other vendor,Other vendor,-2.50\n",
+            encoding="utf-8",
+        )
+        self.pipeline.run_once()
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            ids = dict(
+                connection.execute(
+                    "SELECT description, transaction_id FROM v_transactions"
+                ).fetchall()
+            )
+
+        database = LocalDatabase(self.settings)
+        self.assertEqual(
+            2, database.set_category_overrides([(ids["Card payment"], "dining")])
+        )
+        self.assertEqual(
+            2, database.set_category_overrides([(ids["Corner Store"], "shopping")])
+        )
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            categories = dict(
+                connection.execute(
+                    "SELECT description, category_id FROM v_transactions"
+                ).fetchall()
+            )
+        self.assertEqual(
+            {
+                "Card payment": "dining",
+                "Online order": "dining",
+                "Corner Store": "shopping",
+                "corner store": "shopping",
+                "Other vendor": "uncategorized",
+            },
+            categories,
+        )
+
+        with self.assertRaisesRegex(ValueError, "same vendor"):
+            database.set_category_overrides(
+                [
+                    (ids["Card payment"], "travel"),
+                    (ids["Online order"], "groceries"),
+                ]
+            )
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            categories_after_conflict = dict(
+                connection.execute(
+                    "SELECT description, category_id FROM v_transactions"
+                ).fetchall()
+            )
+        self.assertEqual(categories, categories_after_conflict)
 
 
 class AccountFolderSkeletonTests(unittest.TestCase):

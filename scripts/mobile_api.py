@@ -26,8 +26,10 @@ from flask import Flask, Response, g, jsonify, request
 
 from scripts.database_lock import DatabaseBusyError, open_database
 from scripts.local_accounts import AccountError, AccountStore
+from scripts.database_sync import DatabaseSyncError, sync_database_copies
 from scripts.local_ingestion import (
     ACCOUNTS_DIR_NAME,
+    LocalSettings,
     ensure_account_folders,
     ensure_accounts_directory,
     load_account_folders,
@@ -38,8 +40,6 @@ from scripts.local_ingestion import (
 logger = logging.getLogger("finance-mobile-api")
 
 API_VERSION = 1
-SESSIONS_FILE_NAME = "mobile_sessions.json"
-SESSIONS_FILE_VERSION = 2
 DISCOVERY_REQUEST = b"FINANCE_DISCOVER_V1"
 DISCOVERY_SERVICE = "personal-finance-tracker"
 CURRENCY_PATTERN = re.compile(r"^[A-Z]{3}$")
@@ -75,109 +75,8 @@ class AuthManager:
     token_ttl_seconds: int = 30 * 24 * 3600
     max_failures: int = 8
     failure_window_seconds: int = 300
-    sessions_path: Path | None = None
-    _tokens: dict[str, tuple[float, str, str]] = field(default_factory=dict)
     _failures: dict[str, deque[float]] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
-
-    def __post_init__(self) -> None:
-        self._load_sessions()
-
-    def _load_sessions(self) -> None:
-        if self.sessions_path is None:
-            return
-        try:
-            payload = json.loads(self.sessions_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            logger.warning(
-                "Could not read saved sessions from %s (%s); starting with none",
-                self.sessions_path,
-                exc,
-            )
-            return
-        if not isinstance(payload, dict):
-            return
-        if payload.get("version") != SESSIONS_FILE_VERSION:
-            logger.info("Ignoring saved sessions from an older app version")
-            return
-        sessions = payload.get("sessions")
-        if not isinstance(sessions, list):
-            return
-        account = self.account_store.load()
-        if account is None:
-            if sessions:
-                logger.info("Ignoring saved sessions because no account is configured")
-            return
-        now = time.time()
-        loaded = 0
-        for entry in sessions:
-            if not isinstance(entry, dict):
-                continue
-            token_hash = entry.get("token_sha256")
-            expires_at = entry.get("expires_at")
-            if not isinstance(token_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", token_hash):
-                continue
-            if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
-                continue
-            if expires_at <= now:
-                continue
-            if entry.get("account_fingerprint") != account.fingerprint:
-                continue
-            if entry.get("username") != account.username:
-                continue
-            self._tokens[token_hash] = (float(expires_at), account.fingerprint, account.username)
-            loaded += 1
-        if loaded:
-            logger.info("Loaded %d saved app session(s) from %s", loaded, self.sessions_path)
-
-    def _save_sessions_locked(self, now: float) -> None:
-        if self.sessions_path is None:
-            return
-        account = self.account_store.load()
-        if account is None:
-            self._tokens.clear()
-            saved_sessions: list[dict[str, Any]] = []
-        else:
-            self._tokens = {
-                key: value
-                for key, value in self._tokens.items()
-                if value[0] > now
-                and value[1] == account.fingerprint
-                and value[2] == account.username
-            }
-            saved_sessions = [
-                {
-                    "token_sha256": key,
-                    "expires_at": expiry,
-                    "account_fingerprint": fingerprint,
-                    "username": username,
-                }
-                for key, (expiry, fingerprint, username) in sorted(
-                    self._tokens.items(), key=lambda item: item[1][0]
-                )
-            ]
-        payload = {"version": SESSIONS_FILE_VERSION, "sessions": saved_sessions}
-        try:
-            self.sessions_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self.sessions_path.with_name(
-                f".{self.sessions_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-            )
-            try:
-                tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-                try:
-                    os.chmod(tmp_path, 0o600)
-                except OSError:
-                    pass
-                os.replace(tmp_path, self.sessions_path)
-            finally:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        except OSError:
-            logger.exception("Could not save app sessions to %s", self.sessions_path)
 
     def _prune_failures(self, client: str, now: float) -> deque[float]:
         failures = self._failures.setdefault(client, deque())
@@ -215,40 +114,17 @@ class AuthManager:
             raise ValueError("No account is configured")
         token = secrets.token_urlsafe(32)
         expires_at = _utc_now() + timedelta(seconds=self.token_ttl_seconds)
-        now = time.time()
-        with self._lock:
-            self._tokens[_hash_token(token)] = (
-                expires_at.timestamp(),
-                account.fingerprint,
-                account.username,
-            )
-            self._save_sessions_locked(now)
+        self.account_store.save_session(_hash_token(token), account, expires_at.timestamp())
         return token, expires_at
 
     def validate_token(self, token: str) -> bool:
-        token_hash = _hash_token(token)
-        now = time.time()
-        with self._lock:
-            entry = self._tokens.get(token_hash)
-            if entry is None:
-                return False
-            expires_at, fingerprint, _username = entry
-            if expires_at <= now:
-                self._tokens.pop(token_hash, None)
-                self._save_sessions_locked(now)
-                return False
-            account = self.account_store.load()
-            if account is None or fingerprint != account.fingerprint:
-                self._tokens.pop(token_hash, None)
-                self._save_sessions_locked(now)
-                return False
-            return True
+        try:
+            return self.account_store.session_is_valid(_hash_token(token), time.time())
+        except (OSError, duckdb.Error):
+            return False
 
     def revoke_token(self, token: str) -> None:
-        token_hash = _hash_token(token)
-        with self._lock:
-            if self._tokens.pop(token_hash, None) is not None:
-                self._save_sessions_locked(time.time())
+        self.account_store.revoke_session(_hash_token(token))
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +413,7 @@ def _json_safe(value: Any) -> Any:
 
 def _build_snapshot(data_dir: Path, household_id: str, default_currency: str) -> dict[str, Any]:
     account_folders = _account_folders(data_dir / ACCOUNTS_DIR_NAME)
-    database_path = data_dir / "finance.duckdb"
+    database_path = LocalSettings(data_dir=data_dir).database_path
     snapshot: dict[str, Any] = {
         "api_version": API_VERSION,
         "server_time": _now_iso(),
@@ -553,6 +429,16 @@ def _build_snapshot(data_dir: Path, household_id: str, default_currency: str) ->
         return snapshot
 
     with open_database(database_path, read_only=True) as connection:
+        has_transactions = connection.execute(
+            """
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = 'main' AND table_name = 'transactions'
+              AND table_type = 'BASE TABLE'
+            LIMIT 1
+            """
+        ).fetchone()
+        if has_transactions is None:
+            return snapshot
         account_rows = connection.execute(
             """
             SELECT DISTINCT account_id FROM v_transactions
@@ -582,7 +468,7 @@ def _build_snapshot(data_dir: Path, household_id: str, default_currency: str) ->
             import_rows = connection.execute(
                 """
                 SELECT file_name, status, parser, transaction_count, error_message, synced_at
-                FROM inbox_files
+                FROM inbox_file_sources
                 WHERE household_id = ?
                 ORDER BY synced_at DESC
                 LIMIT 15
@@ -649,7 +535,16 @@ def create_app(
     if max_upload_mb < 1:
         raise ValueError("max_upload_mb must be at least 1")
 
-    account_store = AccountStore(data_dir)
+    settings = LocalSettings(
+        data_dir=data_dir,
+        household_id=household_id,
+        default_currency=default_currency,
+    )
+    try:
+        sync_database_copies(settings)
+    except DatabaseSyncError as exc:
+        logger.warning("Database sync needs review while starting phone API: %s", exc)
+    account_store = AccountStore(data_dir, database_path=settings.database_path)
 
     accounts_dir = ensure_accounts_directory(data_dir)
     ensure_account_folders(accounts_dir, account_folders)
@@ -671,12 +566,23 @@ def create_app(
         token_ttl_seconds=token_ttl_seconds,
         max_failures=max_login_failures,
         failure_window_seconds=login_failure_window_seconds,
-        sessions_path=data_dir / SESSIONS_FILE_NAME,
     )
     upload_lock = threading.Lock()
     app.extensions["finance_auth"] = auth
     app.extensions["finance_accounts"] = account_store
     app.extensions["finance_upload_lock"] = upload_lock
+
+    @app.before_request
+    def sync_shared_database_before_request() -> Any:
+        if request.path == "/api/ping":
+            return None
+        try:
+            sync_database_copies(settings)
+        except DatabaseSyncError as exc:
+            logger.warning("Database sync needs review before API request: %s", exc)
+            response, status = _json_error("database_sync_conflict", str(exc), 409)
+            return response, status
+        return None
 
     def require_auth(view: Callable[..., Any]) -> Callable[..., Any]:
         @wraps(view)
@@ -719,16 +625,29 @@ def create_app(
     def handle_method_not_allowed(_error: Any) -> tuple[Response, int]:
         return _json_error("method_not_allowed", "Method not allowed for this endpoint.", 405)
 
-    def session_response(username: str, token: str, expires_at: datetime) -> dict[str, Any]:
+    def session_response(account: Any, token: str, expires_at: datetime) -> dict[str, Any]:
         return {
             "token": token,
             "expires_at": expires_at.isoformat(),
             "server_time": _now_iso(),
-            "household_id": household_id,
+            "household_id": account.household_id,
             "default_currency": default_currency,
             "api_version": API_VERSION,
-            "username": username,
+            "username": account.username,
+            "user_id": account.user_id,
         }
+
+    def issue_shared_session(account: Any, status_code: int = 200) -> Any:
+        token, expires_at = auth.issue_token()
+        try:
+            # Replicate the hashed session before returning its bearer token so
+            # another responding desktop can validate it immediately.
+            sync_database_copies(settings)
+        except DatabaseSyncError as exc:
+            auth.revoke_token(token)
+            logger.warning("Could not sync a new phone session: %s", exc)
+            return _json_error("database_sync_conflict", str(exc), 409)
+        return jsonify(session_response(account, token, expires_at)), status_code
 
     @app.get("/api/ping")
     def ping() -> Response:
@@ -747,40 +666,41 @@ def create_app(
         if account_store.is_configured():
             return _json_error(
                 "account_exists",
-                "An account already exists on this desktop. Log in instead.",
+                "An account already exists in the shared finance database. Log in instead.",
                 409,
             )
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return _json_error(
-                "invalid_request", "Send a JSON body with a username and PIN.", 400
+                "invalid_request", "Send a JSON body with a username and password.", 400
             )
         try:
-            account = account_store.create(payload.get("username"), payload.get("pin"))
+            account = account_store.create(
+                payload.get("username"), payload.get("password", payload.get("pin"))
+            )
         except AccountError as exc:
             return _json_error(exc.code, exc.message, exc.status)
-        token, expires_at = auth.issue_token()
-        return jsonify(session_response(account.username, token, expires_at)), 201
+        return issue_shared_session(account, status_code=201)
 
     @app.post("/api/login")
     def login() -> Any:
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return _json_error(
-                "invalid_request", "Send a JSON body with your username and PIN.", 400
+                "invalid_request", "Send a JSON body with your username and password.", 400
             )
         if not account_store.is_configured():
             return _json_error(
                 "account_not_setup",
-                "No account exists on this desktop yet. Create one in the desktop app or Android app first.",
+                "No account exists in the shared finance database yet. Create one in the desktop app or Android app first.",
                 409,
             )
         raw_username = payload.get("username")
-        raw_pin = payload.get("pin")
+        raw_password = payload.get("password", payload.get("pin"))
         if not isinstance(raw_username, str) or not raw_username.strip():
             return _json_error("username_required", "Enter your username.", 400)
-        if not isinstance(raw_pin, str) or not raw_pin.strip():
-            return _json_error("pin_required", "Enter your PIN.", 400)
+        if not isinstance(raw_password, str) or not raw_password.strip():
+            return _json_error("password_required", "Enter your password.", 400)
         client = request.remote_addr or "unknown"
         limited, retry_after = auth.rate_limit(client)
         if limited:
@@ -790,14 +710,13 @@ def create_app(
             response.headers["Retry-After"] = str(retry_after)
             return response, status
         username = raw_username.strip().lower()
-        authenticated = account_store.authenticate(username, raw_pin)
-        account = account_store.load()
+        authenticated = account_store.authenticate(username, raw_password)
+        account = account_store.load(username)
         if not authenticated or account is None or account.username != username:
             auth.record_failure(client)
-            return _json_error("invalid_credentials", "Incorrect username or PIN.", 401)
+            return _json_error("invalid_credentials", "Incorrect username or password.", 401)
         auth.clear_failures(client)
-        token, expires_at = auth.issue_token()
-        return jsonify(session_response(account.username, token, expires_at))
+        return issue_shared_session(account)
 
     @app.post("/api/logout")
     @require_auth
@@ -981,6 +900,12 @@ def main() -> int:
     data_dir = args.data_dir.resolve()
     try:
         account_folders = load_account_folders(args.account_folders)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        from scripts.database_sync import sync_database_copies
+
+        sync_database_copies(LocalSettings(data_dir=data_dir))
         app = create_app(
             data_dir,
             household_id=args.household_id,
@@ -988,8 +913,9 @@ def main() -> int:
             max_upload_mb=args.max_upload_mb,
             account_folders=account_folders,
         )
-    except ValueError as exc:
-        parser.error(str(exc))
+    except Exception as exc:
+        logger.error("Could not prepare the local database: %s", exc)
+        return 1
 
     account_store: AccountStore = app.extensions["finance_accounts"]
     logger.info("Personal Finance API v%d", API_VERSION)

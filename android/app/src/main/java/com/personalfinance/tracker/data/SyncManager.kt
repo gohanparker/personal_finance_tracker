@@ -3,6 +3,7 @@ package com.personalfinance.tracker.data
 import com.personalfinance.tracker.data.db.PendingTransactionEntity
 import com.personalfinance.tracker.data.network.ApiClient
 import com.personalfinance.tracker.data.network.ApiException
+import com.personalfinance.tracker.data.network.DesktopDiscovery
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +34,7 @@ class SyncManager(
     private val repository: FinanceRepository,
     private val uploadStore: PendingUploadStore,
     private val api: ApiClient,
+    private val desktopDiscovery: DesktopDiscovery = DesktopDiscovery(),
 ) {
     private val mutex = Mutex()
     private val _status = MutableStateFlow(SyncStatus())
@@ -48,16 +50,19 @@ class SyncManager(
             return SyncOutcome.NotConfigured("Set a desktop address and sign in to sync with the desktop.")
         }
         if (settings.token.isBlank()) {
-            return SyncOutcome.AuthRequired("Sign in with your username and PIN to resume syncing with the desktop.")
+            return SyncOutcome.AuthRequired("Sign in with your username and password to resume syncing.")
         }
         if (settings.tokenExpiresAt <= System.currentTimeMillis()) {
-            return authExpired("Your session expired. Sign in with your username and PIN to reconnect.")
+            return authExpired("Your session expired. Sign in with your username and password to reconnect.")
         }
         _status.update { it.copy(syncing = true) }
+        var activeServerUrl = settings.serverUrl
         try {
             for (item in repository.pendingTransactionsToPush()) {
                 try {
-                    api.postTransaction(settings.serverUrl, settings.token, transactionPayload(item))
+                    activeServerUrl = requestWithFailover(activeServerUrl) { endpoint ->
+                        api.postTransaction(endpoint, settings.token, transactionPayload(item))
+                    }.first
                     repository.markTransactionSent(item.transactionId)
                 } catch (exc: ApiException) {
                     when (handleWriteFailure(exc)) {
@@ -68,7 +73,7 @@ class SyncManager(
                             )
                         }
                         FailureAction.AUTH -> {
-                            return authExpired(exc.message ?: "Your session expired. Sign in with your username and PIN to reconnect.")
+                            return authExpired(exc.message ?: "Your session expired. Sign in with your username and password to reconnect.")
                         }
                         FailureAction.STOP -> {
                             return failed(exc.message ?: "Could not send changes to the desktop app.")
@@ -84,13 +89,15 @@ class SyncManager(
                     continue
                 }
                 try {
-                    api.uploadStatement(
-                        settings.serverUrl,
-                        settings.token,
-                        upload.accountId,
-                        upload.fileName,
-                        file,
-                    )
+                    activeServerUrl = requestWithFailover(activeServerUrl) { endpoint ->
+                        api.uploadStatement(
+                            endpoint,
+                            settings.token,
+                            upload.accountId,
+                            upload.fileName,
+                            file,
+                        )
+                    }.first
                     repository.deletePendingUpload(upload.id)
                     uploadStore.delete(upload.localPath)
                 } catch (exc: ApiException) {
@@ -102,7 +109,7 @@ class SyncManager(
                             )
                         }
                         FailureAction.AUTH -> {
-                            return authExpired(exc.message ?: "Your session expired. Sign in with your username and PIN to reconnect.")
+                            return authExpired(exc.message ?: "Your session expired. Sign in with your username and password to reconnect.")
                         }
                         FailureAction.STOP -> {
                             return failed(exc.message ?: "Could not upload to the desktop app.")
@@ -111,7 +118,10 @@ class SyncManager(
                 }
             }
 
-            val snapshot = api.sync(settings.serverUrl, settings.token)
+            val (connectedUrl, snapshot) = requestWithFailover(activeServerUrl) { endpoint ->
+                api.sync(endpoint, settings.token)
+            }
+            activeServerUrl = connectedUrl
             repository.applySnapshot(snapshot)
             val now = System.currentTimeMillis()
             settingsRepo.updateAfterSync(now, snapshot.defaultCurrency, snapshot.householdId)
@@ -119,13 +129,44 @@ class SyncManager(
             return SyncOutcome.Success
         } catch (exc: ApiException) {
             if (exc.statusCode == 401) {
-                return authExpired(exc.message ?: "Your session expired. Sign in with your username and PIN to reconnect.")
+                return authExpired(exc.message ?: "Your session expired. Sign in with your username and password to reconnect.")
             }
             return failed(exc.message ?: "Could not sync with the desktop app.")
         } catch (exc: Exception) {
             return failed("Sync failed. Your data is safe on this phone; try again shortly.")
         } finally {
             _status.update { it.copy(syncing = false) }
+        }
+    }
+
+    private suspend fun <T> requestWithFailover(
+        preferredUrl: String,
+        request: (String) -> T,
+    ): Pair<String, T> {
+        val candidates = LinkedHashSet<String>().apply { add(preferredUrl) }
+        var nextIndex = 0
+        var discoveryAttempted = false
+        var lastError: ApiException? = null
+        while (true) {
+            if (nextIndex >= candidates.size) {
+                if (discoveryAttempted) {
+                    throw lastError ?: ApiException(0, "desktop_unavailable", "No desktop is available.")
+                }
+                discoveryAttempted = true
+                desktopDiscovery.discoverAll().forEach { candidates.add(it.url) }
+                if (nextIndex >= candidates.size) {
+                    throw lastError ?: ApiException(0, "desktop_unavailable", "No desktop is available.")
+                }
+            }
+            val endpoint = candidates.elementAt(nextIndex++)
+            try {
+                val result = request(endpoint)
+                if (endpoint != preferredUrl) settingsRepo.updateServerUrl(endpoint)
+                return endpoint to result
+            } catch (exc: ApiException) {
+                if (exc.statusCode !in setOf(0, 401, 409, 503)) throw exc
+                lastError = exc
+            }
         }
     }
 

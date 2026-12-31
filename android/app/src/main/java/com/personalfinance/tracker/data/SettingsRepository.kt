@@ -19,6 +19,7 @@ private val Context.financeDataStore: DataStore<Preferences> by preferencesDataS
 data class AppSettings(
     val serverUrl: String = "",
     val username: String = "",
+    val userId: String = "",
     val token: String = "",
     val tokenExpiresAt: Long = 0L,
     val householdId: String = "home",
@@ -33,6 +34,7 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         val SERVER_URL = stringPreferencesKey("server_url")
         val USERNAME = stringPreferencesKey("username")
+        val USER_ID = stringPreferencesKey("user_id")
         val TOKEN = stringPreferencesKey("token")
         val TOKEN_EXPIRES_AT = longPreferencesKey("token_expires_at")
         val HOUSEHOLD_ID = stringPreferencesKey("household_id")
@@ -48,6 +50,7 @@ class SettingsRepository(private val context: Context) {
             AppSettings(
                 serverUrl = prefs[Keys.SERVER_URL].orEmpty(),
                 username = prefs[Keys.USERNAME].orEmpty(),
+                userId = prefs[Keys.USER_ID].orEmpty(),
                 token = prefs[Keys.TOKEN].orEmpty(),
                 tokenExpiresAt = prefs[Keys.TOKEN_EXPIRES_AT] ?: 0L,
                 householdId = prefs[Keys.HOUSEHOLD_ID] ?: "home",
@@ -61,6 +64,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun saveSession(
         serverUrl: String,
         username: String,
+        userId: String,
         token: String,
         expiresAt: Long,
         householdId: String,
@@ -69,6 +73,7 @@ class SettingsRepository(private val context: Context) {
         context.financeDataStore.edit { prefs ->
             prefs[Keys.SERVER_URL] = serverUrl
             if (username.isNotBlank()) prefs[Keys.USERNAME] = username
+            if (userId.isNotBlank()) prefs[Keys.USER_ID] = userId
             prefs[Keys.TOKEN] = token
             prefs[Keys.TOKEN_EXPIRES_AT] = expiresAt
             prefs[Keys.HOUSEHOLD_ID] = householdId
@@ -79,8 +84,8 @@ class SettingsRepository(private val context: Context) {
     /**
      * Saves a new desktop address (or clears it when blank). Cached data, the last
      * sync time and the remembered username stay so the app keeps working offline.
-     * A session token belongs to the desktop it was issued by, so it is cleared
-     * whenever the address actually changes.
+     * Shared-database session tokens work on every synced desktop, so changing
+     * the active address does not invalidate the session.
      */
     suspend fun updateServerUrl(serverUrl: String) {
         val normalized = serverUrl.trim().trimEnd('/')
@@ -91,7 +96,7 @@ class SettingsRepository(private val context: Context) {
             } else {
                 prefs[Keys.SERVER_URL] = normalized
             }
-            if (normalized != previous) {
+            if (normalized != previous && normalized.isBlank()) {
                 prefs.remove(Keys.TOKEN)
                 prefs[Keys.TOKEN_EXPIRES_AT] = 0L
             }

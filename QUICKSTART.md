@@ -1,6 +1,6 @@
 # Quick start
 
-Get the local finance tracker running in a few minutes. Local data stays in the gitignored `local_data/` folder. When you optionally connect Google Drive, only your Up Bank snapshot is stored in your private Drive folder so another computer can load the same Up data.
+Get the local finance tracker running in a few minutes. App settings and credentials stay in the gitignored `local_data/` folder; the database defaults there and can be synchronized with another disk. When you optionally connect Google Drive, only your Up Bank snapshot is stored in your private Drive folder so another computer can load the same Up data.
 
 ## 1. Install once
 
@@ -124,7 +124,7 @@ Any OS with Python 3.11+ (add `--no-browser` to skip opening the dashboard autom
 python scripts/start_local.py
 ```
 
-The launcher runs the folder watcher, dashboard, and optional phone API in the current terminal. Keep the terminal open. The dashboard opens at <http://127.0.0.1:8501>; on first launch, create a username and a 4–12 digit PIN.
+The launcher runs the folder watcher, dashboard, and optional phone API in the current terminal. Keep the terminal open. The dashboard opens at <http://127.0.0.1:8501>; on first launch, create a username and password (12+ characters). The account and Android sessions live in the shared DuckDB file, so computers sync the same login through the configured Stash database.
 
 If Up Bank is configured, the dashboard sidebar shows the last sync time or any sync error. Logs are written to `local_data/logs/`.
 
@@ -142,7 +142,7 @@ powershell -ExecutionPolicy Bypass -File .\startup\stop-local.ps1
 
 ## Next steps
 
-- In **Overview**, click a spending category bar to see its transactions; edit the **Category** column to reassign any transaction.
+- In **Overview**, click a spending category bar to see its transactions; edit the **Category** column to reassign that vendor's transactions.
 - Add bank statements by dropping CSV/PDF files into `local_data/accounts/<account>/`.
 - See [LOCAL_SETUP.md](LOCAL_SETUP.md) for account folders, categories, backups, Google Sheets export, Google Drive sync, and the full Up Bank sync details.
 - See [MOBILE_APP.md](MOBILE_APP.md) for the Android app and phone API.

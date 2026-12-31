@@ -25,6 +25,7 @@ import com.personalfinance.tracker.data.db.toModel
 import com.personalfinance.tracker.data.network.ApiException
 import com.personalfinance.tracker.data.network.DesktopDiscovery
 import com.personalfinance.tracker.data.network.DiscoveredDesktop
+import com.personalfinance.tracker.data.network.LoginResult
 import com.personalfinance.tracker.work.SyncScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -45,7 +46,7 @@ import java.util.UUID
 
 private const val USERNAME_HINT =
     "Username must be 3 to 32 characters using letters, numbers, dots, dashes or underscores."
-private const val PIN_HINT = "PIN must be 4 to 12 digits."
+private const val PASSWORD_HINT = "Password must be 12 to 128 characters."
 private const val ADDRESS_HINT = "Enter a valid desktop address, like http://192.168.0.8:8502"
 private const val GENERIC_AUTH_ERROR = "Could not connect to the desktop app."
 
@@ -84,7 +85,7 @@ data class SignInOverlayState(
 private data class AuthValidation(
     val url: String? = null,
     val username: String = "",
-    val pin: String = "",
+    val password: String = "",
     val error: String? = null,
     val manualAddress: Boolean = false,
 )
@@ -104,6 +105,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val syncManager = ServiceLocator.syncManager(appContext)
     private val api = ServiceLocator.api()
     private val desktopDiscovery = DesktopDiscovery()
+    private var discoveredDesktops: List<DiscoveredDesktop> = emptyList()
 
     private val _gate = MutableStateFlow<Gate>(Gate.Loading)
     val gate: StateFlow<Gate> = _gate.asStateFlow()
@@ -215,7 +217,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     prefillUrl = current.serverUrl,
                     prefillUsername = current.username,
                     notice = if (hadExpiredSession) {
-                        "Your session expired. Sign in with your username and PIN to reconnect."
+                        "Your session expired. Sign in with your username and password to reconnect."
                     } else {
                         null
                     },
@@ -301,7 +303,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     _gate.value = Gate.Onboarding(
                         prefillUrl = current.serverUrl,
                         prefillUsername = current.username,
-                        notice = "Sign in with your username and PIN to reconnect.",
+                        notice = "Sign in with your username and password to reconnect.",
                     )
                     startDiscovery()
                 }
@@ -352,13 +354,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             else -> return
         }
         viewModelScope.launch {
-            val found = desktopDiscovery.discover()
+            val found = desktopDiscovery.discoverAll()
             if (generation != discoveryGeneration) return@launch
+            discoveredDesktops = found
             applyDiscoveryResult(found)
         }
     }
 
-    private fun applyDiscoveryResult(found: DiscoveredDesktop?) {
+    private fun applyDiscoveryResult(foundDesktops: List<DiscoveredDesktop>) {
+        val found = foundDesktops.firstOrNull()
         val onboarding = _gate.value
         if (onboarding is Gate.Onboarding) {
             if (onboarding.busyAction != null) return
@@ -370,7 +374,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     manualAddressRequired = false,
                     error = null,
                     discoveredName = found.name.ifBlank { null },
-                    desktopAccountConfigured = found.accountConfigured,
+                    desktopAccountConfigured = foundDesktops.any { it.accountConfigured },
                 )
             } else {
                 onboarding.copy(
@@ -394,7 +398,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     manualAddressRequired = false,
                     error = null,
                     discoveredName = found.name.ifBlank { null },
-                    desktopAccountConfigured = found.accountConfigured,
+                    desktopAccountConfigured = foundDesktops.any { it.accountConfigured },
                 )
             } else {
                 overlay.copy(
@@ -417,52 +421,78 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         rawUrl: String,
         fallbackUrl: String,
         rawUsername: String,
-        rawPin: String,
+        rawPassword: String,
     ): AuthValidation {
         val urlInput = rawUrl.trim().ifBlank { fallbackUrl.trim() }
         val normalizedUrl = Validation.normalizeServerUrl(urlInput)
             ?: return AuthValidation(error = ADDRESS_HINT, manualAddress = true)
         val username = Validation.normalizeUsername(rawUsername)
-        val pin = rawPin.trim()
+        val password = rawPassword
         if (username.isBlank()) {
             return AuthValidation(url = normalizedUrl, username = username, error = "Enter your username.")
         }
         if (action == AuthAction.REGISTER && !Validation.isValidUsername(username)) {
             return AuthValidation(url = normalizedUrl, username = username, error = USERNAME_HINT)
         }
-        if (pin.isBlank()) {
-            return AuthValidation(url = normalizedUrl, username = username, error = "Enter your PIN.")
+        if (password.isBlank()) {
+            return AuthValidation(url = normalizedUrl, username = username, error = "Enter your password.")
         }
-        if (action == AuthAction.REGISTER && !Validation.isValidPin(pin)) {
-            return AuthValidation(url = normalizedUrl, username = username, error = PIN_HINT)
+        if (action == AuthAction.REGISTER && password.length !in 12..128) {
+            return AuthValidation(url = normalizedUrl, username = username, error = PASSWORD_HINT)
         }
-        return AuthValidation(url = normalizedUrl, username = username, pin = pin)
+        return AuthValidation(url = normalizedUrl, username = username, password = password)
     }
 
     private fun authErrorMessage(exc: ApiException): String = when (exc.code) {
-        "invalid_credentials", "unauthorized" -> "Incorrect username or PIN. Try again."
-        "account_exists" -> "This desktop already has an account. Use Log in instead."
-        "account_not_setup" -> "No account exists on this desktop yet. Use Create account to make one."
+        "invalid_credentials", "unauthorized" -> "Incorrect username or password. Try again."
+        "account_exists" -> "The shared database already has an account. Use Log in instead."
+        "account_not_setup" -> "No account exists in the shared database yet. Use Create account to make one."
         "rate_limited" -> "Too many incorrect attempts. Wait a few minutes and try again."
         "invalid_username" -> USERNAME_HINT
-        "invalid_pin" -> PIN_HINT
+        "invalid_password" -> PASSWORD_HINT
         "username_required" -> "Enter your username."
-        "pin_required" -> "Enter your PIN."
+        "password_required" -> "Enter your password."
         else -> when {
             exc.statusCode == 0 ->
                 "Can't reach the desktop app. Check the laptop is on and the address is right."
-            exc.statusCode == 401 -> "Incorrect username or PIN. Try again."
+            exc.statusCode == 401 -> "Incorrect username or password. Try again."
             exc.statusCode == 429 -> "Too many incorrect attempts. Wait a few minutes and try again."
             else -> exc.message ?: GENERIC_AUTH_ERROR
         }
     }
 
-    fun submitOnboarding(action: AuthAction, rawUrl: String, username: String, pin: String) {
+    private fun authenticateAcrossDesktops(
+        action: AuthAction,
+        preferredUrl: String,
+        username: String,
+        password: String,
+    ): Pair<String, LoginResult> {
+        val candidates = LinkedHashSet<String>().apply {
+            add(preferredUrl)
+            discoveredDesktops.forEach { add(it.url) }
+        }
+        var lastError: ApiException? = null
+        for (candidate in candidates) {
+            try {
+                val result = when (action) {
+                    AuthAction.LOGIN -> api.login(candidate, username, password)
+                    AuthAction.REGISTER -> api.register(candidate, username, password)
+                }
+                return candidate to result
+            } catch (exc: ApiException) {
+                lastError = exc
+                if (exc.statusCode !in setOf(0, 401, 409, 503)) throw exc
+            }
+        }
+        throw lastError ?: ApiException(0, "desktop_unavailable", GENERIC_AUTH_ERROR)
+    }
+
+    fun submitOnboarding(action: AuthAction, rawUrl: String, username: String, password: String) {
         viewModelScope.launch {
             val state = _gate.value as? Gate.Onboarding ?: return@launch
             if (state.busyAction != null) return@launch
             discoveryGeneration++
-            val validation = validateAuthInput(action, rawUrl, state.prefillUrl, username, pin)
+            val validation = validateAuthInput(action, rawUrl, state.prefillUrl, username, password)
             if (validation.error != null || validation.url == null) {
                 _gate.value = state.copy(
                     prefillUrl = validation.url ?: rawUrl,
@@ -484,15 +514,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 error = null,
             )
             try {
-                val result = withContext(Dispatchers.IO) {
-                    when (action) {
-                        AuthAction.LOGIN -> api.login(url, cleanUsername, validation.pin)
-                        AuthAction.REGISTER -> api.register(url, cleanUsername, validation.pin)
-                    }
+                val (connectedUrl, result) = withContext(Dispatchers.IO) {
+                    authenticateAcrossDesktops(action, url, cleanUsername, validation.password)
                 }
                 settingsRepo.saveSession(
-                    serverUrl = url,
+                    serverUrl = connectedUrl,
                     username = result.username.ifBlank { cleanUsername },
+                    userId = result.userId,
                     token = result.token,
                     expiresAt = result.expiresAt,
                     householdId = result.householdId,
@@ -527,7 +555,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun requestSignIn() {
         viewModelScope.launch {
             val current = settingsRepo.current()
-            val needsDiscovery = current.serverUrl.isBlank()
+            val needsDiscovery = true
             discoveryGeneration++
             _signInOverlay.value = SignInOverlayState(
                 visible = true,
@@ -545,12 +573,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _signInOverlay.value = SignInOverlayState()
     }
 
-    fun submitSignInOverlay(action: AuthAction, rawUrl: String, username: String, pin: String) {
+    fun submitSignInOverlay(action: AuthAction, rawUrl: String, username: String, password: String) {
         viewModelScope.launch {
             val state = _signInOverlay.value
             if (!state.visible || state.busyAction != null) return@launch
             discoveryGeneration++
-            val validation = validateAuthInput(action, rawUrl, state.prefillUrl, username, pin)
+            val validation = validateAuthInput(action, rawUrl, state.prefillUrl, username, password)
             if (validation.error != null || validation.url == null) {
                 _signInOverlay.value = state.copy(
                     prefillUrl = validation.url ?: rawUrl,
@@ -572,15 +600,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 error = null,
             )
             try {
-                val result = withContext(Dispatchers.IO) {
-                    when (action) {
-                        AuthAction.LOGIN -> api.login(url, cleanUsername, validation.pin)
-                        AuthAction.REGISTER -> api.register(url, cleanUsername, validation.pin)
-                    }
+                val (connectedUrl, result) = withContext(Dispatchers.IO) {
+                    authenticateAcrossDesktops(action, url, cleanUsername, validation.password)
                 }
                 settingsRepo.saveSession(
-                    serverUrl = url,
+                    serverUrl = connectedUrl,
                     username = result.username.ifBlank { cleanUsername },
+                    userId = result.userId,
                     token = result.token,
                     expiresAt = result.expiresAt,
                     householdId = result.householdId,

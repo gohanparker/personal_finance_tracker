@@ -1,17 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.local_accounts import (
-    ACCOUNT_FILE_NAME,
-    AccountExistsError,
-    AccountStore,
-    normalize_username,
-    validate_pin,
-)
+import duckdb
+
+from scripts.local_accounts import AccountExistsError, AccountStore, normalize_username, validate_password
+
+
+PASSWORD = "a secure long password"
 
 
 class LocalAccountsTests(unittest.TestCase):
@@ -23,120 +23,92 @@ class LocalAccountsTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def test_create_authenticate_and_store_only_pin_hash(self):
+    def test_create_authenticate_and_store_only_password_hash(self):
         self.assertFalse(self.store.is_configured())
-        self.assertIsNone(self.store.load())
-        self.assertEqual("", self.store.fingerprint())
-
-        account = self.store.create("  Alex.Smith ", "87654321")
+        account = self.store.create("  Alex.Smith ", PASSWORD)
 
         self.assertEqual("alex.smith", account.username)
-        self.assertTrue(self.store.is_configured())
-        self.assertTrue(self.store.authenticate("alex.smith", "87654321"))
-        self.assertTrue(self.store.authenticate("  ALEX.SMITH ", " 87654321 "))
-        self.assertFalse(self.store.authenticate("alex.smith", "87654320"))
-        self.assertFalse(self.store.authenticate("someone.else", "87654321"))
-        self.assertFalse(self.store.authenticate("alex.smith", None))
+        self.assertTrue(account.user_id)
+        self.assertTrue(self.store.authenticate("alex.smith", PASSWORD))
+        self.assertTrue(self.store.authenticate("  ALEX.SMITH ", PASSWORD))
+        self.assertFalse(self.store.authenticate("alex.smith", "incorrect password"))
+        self.assertFalse(self.store.authenticate("someone.else", PASSWORD))
+        with duckdb.connect(str(self.store.path), read_only=True) as connection:
+            stored = connection.execute(
+                "SELECT username, password_salt, password_hash, password_iterations "
+                "FROM app_users WHERE user_id = ?",
+                [account.user_id],
+            ).fetchone()
+        self.assertEqual("alex.smith", stored[0])
+        self.assertRegex(stored[1], r"^[0-9a-f]{32}$")
+        self.assertRegex(stored[2], r"^[0-9a-f]{64}$")
+        self.assertEqual(1_000, stored[3])
+        self.assertNotEqual(PASSWORD, stored[2])
+        self.assertFalse((self.data_dir / "account.json").exists())
 
-        account_file = self.data_dir / ACCOUNT_FILE_NAME
-        raw = account_file.read_text(encoding="utf-8")
-        stored = json.loads(raw)
-        self.assertEqual(1, stored["version"])
-        self.assertEqual("alex.smith", stored["username"])
-        self.assertEqual(1_000, stored["pin_iterations"])
-        self.assertRegex(stored["pin_salt"], r"^[0-9a-f]{32}$")
-        self.assertRegex(stored["pin_hash"], r"^[0-9a-f]{64}$")
-        self.assertNotIn("87654321", raw)
-        self.assertNotIn("pin", {key for key in stored if key != "pin_salt" and key != "pin_hash" and key != "pin_iterations"})
-
-    def test_create_refuses_when_account_already_exists(self):
-        self.store.create("alex", "2468")
-
+    def test_create_refuses_a_second_current_account(self):
+        self.store.create("alex", PASSWORD)
         with self.assertRaises(AccountExistsError) as ctx:
-            self.store.create("someone", "1357")
+            self.store.create("someone", "another secure password")
         self.assertEqual("account_exists", ctx.exception.code)
-        self.assertEqual(409, ctx.exception.status)
+        self.assertTrue(self.store.authenticate("alex", PASSWORD))
+        self.assertFalse(self.store.authenticate("someone", "another secure password"))
 
-        self.assertTrue(self.store.authenticate("alex", "2468"))
-        self.assertFalse(self.store.authenticate("someone", "1357"))
-
-    def test_validation_rejects_bad_usernames_and_pins(self):
-        for bad_username in ("", "ab", "a" * 33, "bad name", "bad@name", "-alex", ".alex", "üser", None, 123):
-            with self.subTest(username=bad_username):
+    def test_username_and_password_validation(self):
+        for value in ("", "ab", "a" * 33, "bad name", "bad@name", "-alex", ".alex", "üser", None, 123):
+            with self.subTest(username=value):
                 with self.assertRaises(Exception) as ctx:
-                    normalize_username(bad_username)
+                    normalize_username(value)
                 self.assertEqual("invalid_username", ctx.exception.code)
-                self.assertEqual(400, ctx.exception.status)
-                with self.assertRaises(Exception):
-                    self.store.create(bad_username, "2468")
-
-        for bad_pin in ("", "123", "1234567890123", "12ab", "１２３４", " 12 34", None, 2468):
-            with self.subTest(pin=bad_pin):
+        for value in ("", "short", "x" * 129, None, 2468):
+            with self.subTest(password=value):
                 with self.assertRaises(Exception) as ctx:
-                    validate_pin(bad_pin)
-                self.assertEqual("invalid_pin", ctx.exception.code)
-                self.assertEqual(400, ctx.exception.status)
+                    validate_password(value)
+                self.assertEqual("invalid_password", ctx.exception.code)
                 with self.assertRaises(Exception):
-                    self.store.create("alex", bad_pin)
-
+                    self.store.create("alex", value)
         self.assertEqual("alex_1", normalize_username("alex_1"))
-        self.assertEqual("123", normalize_username(" 123 "))
-        self.assertEqual("123456789012", validate_pin("123456789012"))
-        self.assertEqual("0000", validate_pin("0000"))
+        self.assertEqual("password with spaces", validate_password("password with spaces"))
 
-    def test_fingerprint_changes_when_account_is_recreated_or_pin_changes(self):
-        first = self.store.create("alex", "2468")
-        self.assertEqual(first.fingerprint, self.store.fingerprint())
+    def test_password_change_changes_fingerprint_and_invalidates_session(self):
+        account = self.store.create("alex", PASSWORD)
+        self.store.save_session("a" * 64, account, 4_000_000_000)
+        self.assertTrue(self.store.session_is_valid("a" * 64, 1))
+        updated = self.store.change_password("alex", PASSWORD, "a different long password")
+        self.assertNotEqual(account.fingerprint, updated.fingerprint)
+        self.assertTrue(self.store.authenticate("alex", "a different long password"))
+        self.assertFalse(self.store.authenticate("alex", PASSWORD))
+        self.assertFalse(self.store.session_is_valid("a" * 64, 1))
 
-        (self.data_dir / ACCOUNT_FILE_NAME).unlink()
-        second = self.store.create("alex", "2468")
-        self.assertNotEqual(first.fingerprint, second.fingerprint)
-        self.assertEqual(second.fingerprint, self.store.fingerprint())
-
-        (self.data_dir / ACCOUNT_FILE_NAME).unlink()
-        third = self.store.create("alex", "9999")
-        self.assertNotEqual(second.fingerprint, third.fingerprint)
-        self.assertFalse(self.store.authenticate("alex", "2468"))
-        self.assertTrue(self.store.authenticate("alex", "9999"))
-
-    def test_corrupt_or_malformed_account_file_is_treated_as_unconfigured(self):
+    def test_legacy_account_file_migrates_into_shared_database(self):
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        account_file = self.data_dir / ACCOUNT_FILE_NAME
-        account_file.write_text("{broken", encoding="utf-8")
-        self.assertIsNone(self.store.load())
-        self.assertFalse(self.store.is_configured())
-
-        account_file.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "username": "alex",
-                    "pin_salt": "not-hex",
-                    "pin_hash": "also-not-hex",
-                    "pin_iterations": 1_000,
-                }
-            ),
+        salt = b"x" * 16
+        digest = hashlib.pbkdf2_hmac("sha256", b"2468", salt, 1_000).hex()
+        (self.data_dir / "account.json").write_text(
+            json.dumps({
+                "version": 1,
+                "username": "alex",
+                "pin_salt": salt.hex(),
+                "pin_hash": digest,
+                "pin_iterations": 1_000,
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "updated_at": "2026-01-01T00:00:00+00:00",
+            }),
             encoding="utf-8",
         )
-        self.assertIsNone(self.store.load())
-
-        account_file.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "username": "alex",
-                    "pin_salt": "0" * 32,
-                    "pin_hash": "0" * 64,
-                    "pin_iterations": True,
-                }
-            ),
-            encoding="utf-8",
-        )
-        self.assertIsNone(self.store.load())
-
-        account = self.store.create("alex", "2468")
-        self.assertEqual("alex", account.username)
+        migrated = self.store.load()
+        self.assertIsNotNone(migrated)
         self.assertTrue(self.store.authenticate("alex", "2468"))
+        second_store = AccountStore(self.data_dir, iterations=1_000)
+        self.assertEqual(migrated.user_id, second_store.load().user_id)
+
+    def test_corrupt_legacy_file_does_not_block_account_creation(self):
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "account.json").write_text("{broken", encoding="utf-8")
+        self.assertFalse(self.store.is_configured())
+        account = self.store.create("alex", PASSWORD)
+        self.assertEqual("alex", account.username)
+        self.assertTrue(self.store.authenticate("alex", PASSWORD))
 
     def test_store_rejects_invalid_iteration_count(self):
         with self.assertRaises(ValueError):

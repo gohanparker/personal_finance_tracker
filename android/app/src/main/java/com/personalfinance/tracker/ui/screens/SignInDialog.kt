@@ -52,12 +52,12 @@ import com.personalfinance.tracker.ui.components.NoticeTone
 @Composable
 fun SignInDialog(
     state: SignInOverlayState,
-    onSubmit: (AuthAction, rawUrl: String, username: String, pin: String) -> Unit,
+    onSubmit: (AuthAction, rawUrl: String, username: String, password: String) -> Unit,
     onFindDesktop: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var username by rememberSaveable { mutableStateOf(state.prefillUsername) }
-    var pin by rememberSaveable { mutableStateOf("") }
+    var password by rememberSaveable { mutableStateOf("") }
     var url by rememberSaveable { mutableStateOf(state.prefillUrl) }
     var urlTouched by rememberSaveable { mutableStateOf(false) }
     var showAddress by rememberSaveable { mutableStateOf(state.manualAddressRequired) }
@@ -75,7 +75,7 @@ fun SignInDialog(
     val busy = state.busyAction != null
 
     fun submit(action: AuthAction) {
-        if (!busy) onSubmit(action, url, username, pin)
+        if (!busy) onSubmit(action, url, username, password)
     }
 
     Dialog(
@@ -105,7 +105,7 @@ fun SignInDialog(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "Your latest synced data stays on this phone. Enter your username and PIN to resume syncing with the desktop; the PIN is never stored.",
+                    text = "Your latest synced data stays on this phone. Enter your username and password to resume syncing with any available desktop; the password is not stored on this phone.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -163,7 +163,7 @@ fun SignInDialog(
                     }
                     TextButton(
                         onClick = { showAddress = !showAddress },
-                        enabled = !busy,
+                        enabled = !busy && !state.discovering,
                     ) {
                         Text(if (showAddress) "Hide address" else "Enter address")
                     }
@@ -177,7 +177,7 @@ fun SignInDialog(
                             urlTouched = true
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = !busy,
+                        enabled = !busy && !state.discovering,
                         singleLine = true,
                         label = { Text("Desktop address") },
                         placeholder = { Text("http://192.168.0.8:8502") },
@@ -209,19 +209,19 @@ fun SignInDialog(
                     shape = RoundedCornerShape(14.dp),
                 )
                 OutlinedTextField(
-                    value = pin,
-                    onValueChange = { value -> pin = value.filter { it.isDigit() }.take(12) },
+                    value = password,
+                    onValueChange = { password = it.take(128) },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !busy,
                     singleLine = true,
-                    label = { Text("PIN") },
-                    placeholder = { Text("4 to 12 digits") },
+                    label = { Text("Password") },
+                    placeholder = { Text("12+ characters for new accounts") },
                     leadingIcon = {
                         Icon(imageVector = Icons.Rounded.Lock, contentDescription = null)
                     },
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.NumberPassword,
+                        keyboardType = KeyboardType.Password,
                         imeAction = ImeAction.Done,
                     ),
                     keyboardActions = KeyboardActions(onDone = { submit(AuthAction.LOGIN) }),
@@ -237,7 +237,7 @@ fun SignInDialog(
                     OutlinedButton(
                         onClick = { submit(AuthAction.REGISTER) },
                         modifier = Modifier.weight(1f),
-                        enabled = !busy,
+                        enabled = !busy && !state.discovering,
                         shape = RoundedCornerShape(12.dp),
                     ) {
                         if (state.busyAction == AuthAction.REGISTER) {
@@ -254,7 +254,7 @@ fun SignInDialog(
                     Button(
                         onClick = { submit(AuthAction.LOGIN) },
                         modifier = Modifier.weight(1f),
-                        enabled = !busy,
+                        enabled = !busy && !state.discovering,
                         shape = RoundedCornerShape(12.dp),
                     ) {
                         if (state.busyAction == AuthAction.LOGIN) {

@@ -1020,10 +1020,13 @@ def sync_all_sources(
     Both the watcher and the desktop dashboard use this path on startup. A
     cross-process lock keeps their DuckDB and Drive sync state writes ordered.
     """
+    from scripts.database_sync import sync_database_copies
+
+    sync_database_copies(settings)
     lock_path = Path(settings.data_dir) / UP_SYNC_LOCK_FILE_NAME
     try:
         with exclusive_file_lock(lock_path, timeout=UP_SYNC_LOCK_TIMEOUT_SECONDS):
-            return _sync_all_sources_locked(
+            result = _sync_all_sources_locked(
                 settings,
                 account_id=account_id,
                 token=token,
@@ -1044,6 +1047,8 @@ def sync_all_sources(
             "up_sync": None,
             "errors": [message],
         }
+    sync_database_copies(settings)
+    return result
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

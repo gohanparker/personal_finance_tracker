@@ -18,7 +18,7 @@ from streamlit.testing.v1 import AppTest
 from scripts import google_drive, up_bank
 from scripts.date_presets import DATE_PRESETS, preset_range
 from scripts.ingestion_models import ParsedTransaction
-from scripts.local_accounts import ACCOUNT_FILE_NAME, AccountStore
+from scripts.local_accounts import AccountStore
 from scripts.local_ingestion import (
     ACCOUNT_FOLDERS_ENV,
     LocalDatabase,
@@ -29,7 +29,8 @@ from scripts.local_ingestion import (
 
 DASHBOARD = Path(__file__).resolve().parent / "local_dashboard.py"
 DATE_RANGE_KEY = "finance_date_range"
-AUTH_INPUT_LABELS = {"Username", "PIN", "Confirm PIN"}
+AUTH_INPUT_LABELS = {"Username", "Password", "Confirm password"}
+TEST_PASSWORD = "a secure long password"
 
 
 def auth_inputs(app: AppTest) -> list:
@@ -62,24 +63,24 @@ class LocalDashboardAuthTests(unittest.TestCase):
         self.assertEqual(3, len(app.text_input))
 
         app.text_input[0].input("alex")
-        app.text_input[1].input("2468")
-        app.text_input[2].input("1357")
+        app.text_input[1].input(TEST_PASSWORD)
+        app.text_input[2].input("a different long password")
         app.button[0].click().run()
         self.assertTrue(any("don't match" in item.value for item in app.error))
-        self.assertFalse((self.data_dir / ACCOUNT_FILE_NAME).exists())
+        self.assertFalse(AccountStore(self.data_dir).is_configured())
 
         app.text_input[0].input("alex")
-        app.text_input[1].input("123")
-        app.text_input[2].input("123")
+        app.text_input[1].input("short")
+        app.text_input[2].input("short")
         app.button[0].click().run()
-        self.assertTrue(any("PIN must be 4 to 12 digits" in item.value for item in app.error))
-        self.assertFalse((self.data_dir / ACCOUNT_FILE_NAME).exists())
+        self.assertTrue(any("Password must be 12 to 128 characters" in item.value for item in app.error))
+        self.assertFalse(AccountStore(self.data_dir).is_configured())
 
         app.text_input[0].input("alex")
-        app.text_input[1].input("2468")
-        app.text_input[2].input("2468")
+        app.text_input[1].input(TEST_PASSWORD)
+        app.text_input[2].input(TEST_PASSWORD)
         app.button[0].click().run()
-        self.assertTrue((self.data_dir / ACCOUNT_FILE_NAME).exists())
+        self.assertTrue(AccountStore(self.data_dir).is_configured())
         self.assertEqual("Overview", app.tabs[0].label)
         # The login/create form must be gone once signed in (not just below the dashboard).
         self.assertFalse(
@@ -97,12 +98,12 @@ class LocalDashboardAuthTests(unittest.TestCase):
         self.assertTrue(any("Welcome back" in item.value for item in app.markdown))
 
         app.text_input[0].input("alex")
-        app.text_input[1].input("0000")
+        app.text_input[1].input("incorrect password")
         app.button[0].click().run()
-        self.assertTrue(any("Incorrect username or PIN" in item.value for item in app.error))
+        self.assertTrue(any("Incorrect username or password" in item.value for item in app.error))
 
         app.text_input[0].input("ALEX")
-        app.text_input[1].input("2468")
+        app.text_input[1].input(TEST_PASSWORD)
         app.button[0].click().run()
         self.assertEqual("Overview", app.tabs[0].label)
         self.assertFalse(
@@ -112,7 +113,7 @@ class LocalDashboardAuthTests(unittest.TestCase):
 
     def test_new_browser_session_requires_login(self):
         store = AccountStore(self.data_dir, iterations=1_000)
-        store.create("alex", "2468")
+        store.create("alex", TEST_PASSWORD)
 
         app = self.new_app()
         self.assertEqual("Log in", app.subheader[0].value)
@@ -120,12 +121,12 @@ class LocalDashboardAuthTests(unittest.TestCase):
         self.assertEqual(0, len(app.tabs))
 
         app.text_input[0].input("someone")
-        app.text_input[1].input("2468")
+        app.text_input[1].input(TEST_PASSWORD)
         app.button[0].click().run()
-        self.assertTrue(any("Incorrect username or PIN" in item.value for item in app.error))
+        self.assertTrue(any("Incorrect username or password" in item.value for item in app.error))
 
         app.text_input[0].input("alex")
-        app.text_input[1].input("2468")
+        app.text_input[1].input(TEST_PASSWORD)
         app.button[0].click().run()
         self.assertEqual("Overview", app.tabs[0].label)
         self.assertFalse(
@@ -178,12 +179,12 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
         account_dir.mkdir(parents=True, exist_ok=True)
         (account_dir / "transactions.csv").write_text(csv_text, encoding="utf-8")
         self.pipeline.run_once()
-        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+        AccountStore(self.data_dir, iterations=1_000).create("alex", TEST_PASSWORD)
 
         self.app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
         self.app.run()
         self.app.text_input[0].input("alex")
-        self.app.text_input[1].input("2468")
+        self.app.text_input[1].input(TEST_PASSWORD)
         self.app.button[0].click().run()
         self.assertEqual(0, len(self.app.exception))
 
@@ -290,12 +291,12 @@ class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
         account_dir.mkdir(parents=True, exist_ok=True)
         (account_dir / "transactions.csv").write_text(csv_text, encoding="utf-8")
         self.pipeline.run_once()
-        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+        AccountStore(self.data_dir, iterations=1_000).create("alex", TEST_PASSWORD)
 
         self.app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
         self.app.run()
         self.app.text_input[0].input("alex")
-        self.app.text_input[1].input("2468")
+        self.app.text_input[1].input(TEST_PASSWORD)
         self.app.button[0].click().run()
         self.assertEqual(0, len(self.app.exception))
 
@@ -504,11 +505,11 @@ class LocalDashboardDatabaseLockTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.pipeline.run_once()
-        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+        AccountStore(self.data_dir, iterations=1_000).create("alex", TEST_PASSWORD)
         self.app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
         self.app.run()
         self.app.text_input[0].input("alex")
-        self.app.text_input[1].input("2468")
+        self.app.text_input[1].input(TEST_PASSWORD)
         self.app.button[0].click().run()
         self.assertEqual(0, len(self.app.exception))
 
@@ -582,12 +583,12 @@ class LocalDashboardAccountsTests(unittest.TestCase):
                 account_folders=("amex_credit_card", "up"),
             )
         ).run_once()
-        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+        AccountStore(self.data_dir, iterations=1_000).create("alex", TEST_PASSWORD)
 
         self.app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
         self.app.run()
         self.app.text_input[0].input("alex")
-        self.app.text_input[1].input("2468")
+        self.app.text_input[1].input(TEST_PASSWORD)
         self.app.button[0].click().run()
         self.assertEqual(0, len(self.app.exception))
 
@@ -652,7 +653,7 @@ class UpBankStatusTests(unittest.TestCase):
         os.environ["FINANCE_DATA_DIR"] = str(self.data_dir)
         os.environ.pop("UP_API_TOKEN", None)
         LocalIngestionPipeline(LocalSettings(data_dir=self.data_dir)).run_once()
-        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+        AccountStore(self.data_dir, iterations=1_000).create("alex", TEST_PASSWORD)
 
     def tearDown(self):
         if self._previous_data_dir is None:
@@ -678,7 +679,7 @@ class UpBankStatusTests(unittest.TestCase):
         app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
         app.run()
         app.text_input[0].input("alex")
-        app.text_input[1].input("2468")
+        app.text_input[1].input(TEST_PASSWORD)
         app.button[0].click().run()
 
         self.assertEqual(0, len(app.exception))
@@ -725,7 +726,7 @@ class LocalDashboardDriveTests(unittest.TestCase):
                 )
             ],
         )
-        AccountStore(self.data_dir, iterations=1_000).create("alex", "2468")
+        AccountStore(self.data_dir, iterations=1_000).create("alex", TEST_PASSWORD)
 
     def tearDown(self):
         for key, value in self._previous_env.items():
@@ -773,7 +774,7 @@ class LocalDashboardDriveTests(unittest.TestCase):
         app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
         app.run()
         app.text_input[0].input("alex")
-        app.text_input[1].input("2468")
+        app.text_input[1].input(TEST_PASSWORD)
         app.button[0].click().run()
         self.assertEqual(0, len(app.exception))
         return app
@@ -912,7 +913,7 @@ class LocalDashboardDriveTests(unittest.TestCase):
             app.run()
             self.assertEqual(1, mocked.call_count)
             app.text_input[0].input("alex")
-            app.text_input[1].input("2468")
+            app.text_input[1].input(TEST_PASSWORD)
             app.button[0].click().run()
             self.assertEqual(0, len(app.exception))
             self.assertEqual(1, mocked.call_count)

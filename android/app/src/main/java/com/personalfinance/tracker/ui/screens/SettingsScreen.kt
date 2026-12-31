@@ -239,7 +239,7 @@ fun SettingsScreen(
                 Bullet("New transactions and statement uploads are saved on the phone first, then sent automatically when the desktop app is reachable.")
                 Bullet("The app syncs when you open it, every minute while it stays open, every 15 minutes in the background, and whenever you tap Sync.")
                 Bullet("If a sync can't complete, or your session needs renewing, the app keeps your latest synced copy and shows a sign-in prompt instead of hiding your data.")
-                Bullet("Your PIN is only sent to your desktop to sign in and is never stored on this phone. The session token is kept in app-private storage and replaced when you sign in again or cleared when you disconnect.")
+                Bullet("Your password is sent directly to the desktop app to authenticate and is never stored on this phone. The session token is kept in app-private storage and works with any desktop after its database syncs.")
             }
         }
 

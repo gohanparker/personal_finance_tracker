@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts import google_drive, up_bank
 from scripts.database_lock import DatabaseBusyError, exclusive_file_lock, open_database
+from scripts.database_sync import DatabaseSyncError, sync_database_copies
 from scripts.date_presets import DATE_PRESETS, preset_range
 from scripts.local_accounts import Account, AccountError, AccountStore
 from scripts.local_ingestion import (
@@ -33,19 +34,38 @@ from scripts.transaction_categories import (
 )
 from scripts.up_bank import UP_SOURCE_SYSTEM
 
+st.set_page_config(page_title="Personal Finance", page_icon="💰", layout="wide")
 
 DEFAULT_DATA_DIR = REPO_ROOT / "local_data"
 DATA_DIR = Path(os.getenv("FINANCE_DATA_DIR", str(DEFAULT_DATA_DIR))).resolve()
-DATABASE_PATH = DATA_DIR / "finance.duckdb"
+try:
+    DATABASE_PATH = LocalSettings(data_dir=DATA_DIR).database_path
+except (OSError, ValueError) as exc:
+    st.error(f"Could not access the configured finance database: {exc}")
+    st.stop()
+
+try:
+    with st.spinner("Checking local and stash database copies…", show_time=True):
+        database_sync_result = sync_database_copies(LocalSettings(data_dir=DATA_DIR))
+except (DatabaseSyncError, DatabaseBusyError, OSError, ValueError) as exc:
+    st.error(f"Database sync needs attention: {exc}")
+    st.stop()
+if database_sync_result.action == "remote_to_local":
+    st.cache_data.clear()
 AUTH_SESSION_KEY = "finance_authenticated_fingerprint"
 DATE_RANGE_KEY = "finance_date_range"
 DATE_BOUNDS_KEY = "finance_date_bounds"
 AUTH_ERROR_KEY = "finance_auth_error"
 CREATE_USERNAME_KEY = "finance_create_username"
-CREATE_PIN_KEY = "finance_create_pin"
+CREATE_PIN_KEY = "finance_create_password"
 CREATE_CONFIRM_KEY = "finance_create_confirm"
 LOGIN_USERNAME_KEY = "finance_login_username"
-LOGIN_PIN_KEY = "finance_login_pin"
+LOGIN_PIN_KEY = "finance_login_password"
+CHANGE_OLD_PASSWORD_KEY = "finance_change_old_password"
+CHANGE_NEW_PASSWORD_KEY = "finance_change_new_password"
+CHANGE_CONFIRM_PASSWORD_KEY = "finance_change_confirm_password"
+CHANGE_PASSWORD_ERROR_KEY = "finance_change_password_error"
+CHANGE_PASSWORD_MESSAGE_KEY = "finance_change_password_message"
 ACCOUNT_NAME_KEY = "finance_account_name"
 CATEGORY_DRILLDOWN_KEY = "finance_selected_category"
 CATEGORY_CHART_PREFIX = "finance_category_chart"
@@ -92,7 +112,6 @@ IMPORT_COLUMNS = [
 ]
 
 
-st.set_page_config(page_title="Personal Finance", page_icon="💰", layout="wide")
 st.title("Personal Finance")
 
 
@@ -121,7 +140,20 @@ def _run_startup_sync(data_dir: str) -> dict:
         }
 
 
-startup_sync = _run_startup_sync(str(DATA_DIR))
+with st.spinner(
+    "Syncing your latest Up Bank and Google Drive data…", show_time=True
+):
+    startup_sync = _run_startup_sync(str(DATA_DIR))
+
+try:
+    post_startup_sync_result = sync_database_copies(LocalSettings(data_dir=DATA_DIR))
+except (DatabaseSyncError, DatabaseBusyError, OSError, ValueError) as exc:
+    st.error(f"Database sync needs attention: {exc}")
+    st.stop()
+if post_startup_sync_result.action == "remote_to_local":
+    st.cache_data.clear()
+if post_startup_sync_result.action != "in_sync":
+    database_sync_result = post_startup_sync_result
 
 
 def _signed_in_account(store: AccountStore) -> Account | None:
@@ -153,15 +185,15 @@ def _remember_signed_in(account: Account) -> None:
 
 
 def _on_create_account() -> None:
-    store = AccountStore(DATA_DIR)
+    store = AccountStore(DATA_DIR, database_path=DATABASE_PATH)
     username = st.session_state.get(CREATE_USERNAME_KEY, "")
-    pin = st.session_state.get(CREATE_PIN_KEY, "")
+    password = st.session_state.get(CREATE_PIN_KEY, "")
     confirm = st.session_state.get(CREATE_CONFIRM_KEY, "")
-    if pin != confirm:
-        st.session_state[AUTH_ERROR_KEY] = "The PINs don't match. Try again."
+    if password != confirm:
+        st.session_state[AUTH_ERROR_KEY] = "The passwords don't match. Try again."
         return
     try:
-        account = store.create(username, pin)
+        account = store.create(username, password)
     except AccountError as exc:
         st.session_state[AUTH_ERROR_KEY] = exc.message
         return
@@ -169,15 +201,34 @@ def _on_create_account() -> None:
 
 
 def _on_login() -> None:
-    store = AccountStore(DATA_DIR)
+    store = AccountStore(DATA_DIR, database_path=DATABASE_PATH)
     username = st.session_state.get(LOGIN_USERNAME_KEY, "")
-    pin = st.session_state.get(LOGIN_PIN_KEY, "")
-    if store.authenticate(username, pin):
-        account = store.load()
+    password = st.session_state.get(LOGIN_PIN_KEY, "")
+    if store.authenticate(username, password):
+        account = store.load(username)
         if account is not None:
             _remember_signed_in(account)
             return
-    st.session_state[AUTH_ERROR_KEY] = "Incorrect username or PIN."
+    st.session_state[AUTH_ERROR_KEY] = "Incorrect username or password."
+
+
+def _on_change_password() -> None:
+    store = AccountStore(DATA_DIR, database_path=DATABASE_PATH)
+    old_password = st.session_state.get(CHANGE_OLD_PASSWORD_KEY, "")
+    new_password = st.session_state.get(CHANGE_NEW_PASSWORD_KEY, "")
+    confirm = st.session_state.get(CHANGE_CONFIRM_PASSWORD_KEY, "")
+    st.session_state.pop(CHANGE_PASSWORD_MESSAGE_KEY, None)
+    if new_password != confirm:
+        st.session_state[CHANGE_PASSWORD_ERROR_KEY] = "The passwords don't match."
+        return
+    try:
+        updated = store.change_password(account.username, old_password, new_password)
+    except AccountError as exc:
+        st.session_state[CHANGE_PASSWORD_ERROR_KEY] = exc.message
+        return
+    st.session_state.pop(CHANGE_PASSWORD_ERROR_KEY, None)
+    st.session_state[CHANGE_PASSWORD_MESSAGE_KEY] = "Password updated. Other devices will need to sign in again."
+    _remember_signed_in(updated)
 
 
 def _on_log_out() -> None:
@@ -271,8 +322,8 @@ def _render_auth_gate(store: AccountStore) -> Account | None:
     if current is None:
         st.subheader("Create your account")
         st.write(
-            "Set one username and PIN for this desktop. Use the same username and PIN "
-            "in the Android app to sync this household's data with your phone."
+            "Create the shared account once. Its username and password work on any "
+            "desktop that syncs with the stash database and in the Android app."
         )
         with st.form("create_account"):
             st.text_input(
@@ -282,38 +333,35 @@ def _render_auth_gate(store: AccountStore) -> Account | None:
                 key=CREATE_USERNAME_KEY,
             )
             st.text_input(
-                "PIN (4 to 12 digits)",
+                "Password (12 characters or more)",
                 type="password",
-                max_chars=12,
+                max_chars=128,
                 key=CREATE_PIN_KEY,
             )
-            st.text_input("Confirm PIN", type="password", max_chars=12, key=CREATE_CONFIRM_KEY)
+            st.text_input("Confirm password", type="password", max_chars=128, key=CREATE_CONFIRM_KEY)
             st.form_submit_button("Create account", type="primary", on_click=_on_create_account)
         if error:
             st.error(error)
         st.caption(
-            "Your existing transactions stay exactly as they are. The PIN is stored only "
-            "as a salted PBKDF2 hash in local_data/account.json."
+            "Your existing transactions stay as they are. The password hash and stable "
+            "user ID are stored in the synchronized finance database."
         )
     else:
         st.subheader("Log in")
         st.write(
-            f"Welcome back, **{current.username}**. Enter your username and PIN to open the dashboard."
+            f"Welcome back, **{current.username}**. Enter your username and password to open the dashboard."
         )
         with st.form("login"):
             st.text_input("Username", max_chars=32, key=LOGIN_USERNAME_KEY)
-            st.text_input("PIN", type="password", max_chars=12, key=LOGIN_PIN_KEY)
+            st.text_input("Password", type="password", max_chars=128, key=LOGIN_PIN_KEY)
             st.form_submit_button("Log in", type="primary", on_click=_on_login)
         if error:
             st.error(error)
-        st.caption(
-            "Forgot your PIN? Delete local_data/account.json on the desktop and create a new "
-            "account here; the Android app must then sign in again with the new account."
-        )
+        st.caption("Your account is shared with other desktops after the next database sync.")
     return None
 
 
-account_store = AccountStore(DATA_DIR)
+account_store = AccountStore(DATA_DIR, database_path=DATABASE_PATH)
 account = _render_auth_gate(account_store)
 if account is None:
     st.stop()
@@ -428,6 +476,7 @@ def _category_editor_key(
 
 def _save_category_changes(changes: list[tuple[str, str]]) -> tuple[int, str | None]:
     settings = LocalSettings(data_dir=DATA_DIR)
+    sync_database_copies(settings)
     changed = 0
     drive_warning: str | None = None
     with exclusive_file_lock(
@@ -443,6 +492,11 @@ def _save_category_changes(changes: list[tuple[str, str]]) -> tuple[int, str | N
             except Exception as exc:
                 message = " ".join(str(exc).split())[:240] or "Google Drive sync failed."
                 drive_warning = message
+    try:
+        sync_database_copies(settings)
+    except (DatabaseSyncError, DatabaseBusyError, OSError, ValueError) as exc:
+        message = " ".join(str(exc).split())[:240] or "Database sync needs attention."
+        drive_warning = "; ".join(value for value in (drive_warning, message) if value)
     try:
         from scripts.sheets_export import export_if_configured
 
@@ -586,9 +640,12 @@ def load_dashboard_data(database_path: str, data_dir: str):
 
 
 try:
-    filter_values, all_transactions, imports, drive_status = load_dashboard_data(
-        str(DATABASE_PATH), str(DATA_DIR)
-    )
+    with st.spinner(
+        "Loading transactions and dashboard totals…", show_time=True
+    ):
+        filter_values, all_transactions, imports, drive_status = load_dashboard_data(
+            str(DATABASE_PATH), str(DATA_DIR)
+        )
 except (duckdb.Error, DatabaseBusyError) as exc:
     if isinstance(exc, DatabaseBusyError) or "lock" in str(exc).lower():
         st.warning("The database is briefly busy processing a file. Refresh in a few seconds.")
@@ -603,6 +660,26 @@ currencies = list(currencies or [])
 with st.sidebar:
     st.caption(f"Signed in as **{account.username}**")
     st.button("Log out", on_click=_on_log_out)
+    with st.expander("Change password"):
+        st.text_input("Current password", type="password", key=CHANGE_OLD_PASSWORD_KEY)
+        st.text_input("New password (12+ characters)", type="password", max_chars=128, key=CHANGE_NEW_PASSWORD_KEY)
+        st.text_input("Confirm new password", type="password", max_chars=128, key=CHANGE_CONFIRM_PASSWORD_KEY)
+        st.button("Update password", on_click=_on_change_password)
+        if st.session_state.get(CHANGE_PASSWORD_ERROR_KEY):
+            st.error(st.session_state[CHANGE_PASSWORD_ERROR_KEY])
+        if st.session_state.get(CHANGE_PASSWORD_MESSAGE_KEY):
+            st.success(st.session_state[CHANGE_PASSWORD_MESSAGE_KEY])
+    if database_sync_result.action == "remote_unavailable":
+        st.warning(
+            "Stash database disk unavailable. Using the local copy; changes will sync "
+            "when the disk is available."
+        )
+    elif database_sync_result.action == "local_to_remote":
+        st.caption("Local database changes synced to the stash disk.")
+    elif database_sync_result.action == "remote_to_local":
+        st.caption("Loaded the newer database copy from the stash disk.")
+    elif database_sync_result.action == "merged":
+        st.caption("Merged independent changes from this computer and the stash database.")
     up_bank_status = _up_bank_status_text(DATA_DIR)
     if up_bank_status:
         st.caption(up_bank_status)
@@ -812,7 +889,9 @@ with overview_tab:
                     on_click=_clear_category_drilldown,
                 )
                 st.caption(
-                    "Change a row's **Category** to move it to a different category."
+                    "Changing a category updates every transaction with the same vendor. "
+                    "Vendor matching uses the counterparty, or the exact description "
+                    "when no counterparty is listed."
                 )
                 editor_columns = [
                     "transaction_date",
@@ -849,7 +928,7 @@ with overview_tab:
                             "Category",
                             options=reassign_options,
                             required=True,
-                            help="Choose a different category to move this transaction.",
+                            help="Choose a category for this vendor's transactions.",
                         )
                     },
                     num_rows="fixed",
@@ -868,7 +947,13 @@ with overview_tab:
                             changes.append((transaction_ids[position], new_category))
                 if changes:
                     try:
-                        changed_count, drive_warning = _save_category_changes(changes)
+                        with st.spinner(
+                            "Saving category changes and syncing connected data…",
+                            show_time=True,
+                        ):
+                            changed_count, drive_warning = _save_category_changes(
+                                changes
+                            )
                     except Exception as exc:
                         message = " ".join(str(exc).split())[:240] or "Could not save."
                         st.session_state[CATEGORY_FLASH_KEY] = (
@@ -880,8 +965,8 @@ with overview_tab:
                         if drive_warning:
                             st.session_state[CATEGORY_FLASH_KEY] = (
                                 "warning",
-                                f"Saved {changed_count} {noun} locally, but Google Drive "
-                                f"sync failed: {drive_warning}",
+                                f"Saved {changed_count} {noun} locally, but connected data "
+                                f"sync needs attention: {drive_warning}",
                             )
                         else:
                             st.session_state[CATEGORY_FLASH_KEY] = (
@@ -953,4 +1038,3 @@ with accounts_tab:
         f"Folders are created under {DATA_DIR / ACCOUNTS_DIR_NAME} and listed in "
         f"{account_folders_path()}."
     )
-

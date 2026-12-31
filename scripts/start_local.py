@@ -1028,7 +1028,7 @@ def _run(args: argparse.Namespace) -> int:
             urls = ", ".join(f"http://{address}:{api_port}" for address in addresses)
             print(f"Phone server address(es): {urls}")
         print(
-            "Account: create a username and PIN on first launch in the dashboard or the "
+            "Account: create a username and password on first launch in the dashboard or the "
             f"Android app (stored in {data_dir / 'account.json'})."
         )
         print(

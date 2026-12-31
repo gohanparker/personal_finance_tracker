@@ -13,9 +13,11 @@ local_data/                  Private local data (gitignored)
     amex_credit_card/
       statement-2026-07.pdf
   manual_entries/            Queue of phone-entered transactions (drained by the watcher)
-  finance.duckdb  Dedicated analytical database
-  account.json              Local username + hashed PIN (dashboard and Android app)
-  mobile_sessions.json       Hashed 30-day app sessions (survive desktop restarts)
+  finance.duckdb  Local working database
+  database-sync.json  Optional shared-disk sync target
+  device-id.json             This computer's statement-ingestion identity
+  database-sync-state.json   This computer's last shared-database sync
+  database-sync-base.duckdb  Last common copy used for safe three-way merges
   up_api_token              Optional Up Bank Personal Access Token (keep private)
   up_sync_state.json        Up Bank/Drive sync status shown in the dashboard
   google-drive.json         Optional Google Drive folder configuration for Up sync
@@ -75,9 +77,11 @@ powershell -ExecutionPolicy Bypass -File .\startup\stop-local.ps1
 
 The wrappers in `startup/` delegate to `scripts/start_local.py` (stdlib-only). The launcher runs the folder watcher, Streamlit dashboard, and phone API as child processes **in this same terminal window**, so pressing **Ctrl+C** or **closing the terminal kills all three services**. It logs to `local_data/logs/watcher.log`, `local_data/logs/dashboard.log`, and `local_data/logs/api.log` on all platforms, records process PIDs in `local_data/local-processes.json`, opens the dashboard unless `--no-browser`/`-NoBrowser` is given, and binds the phone API to port `8502` by default (override with `FINANCE_API_HOST`/`FINANCE_API_PORT`). Windows also uses a best-effort Job Object so closing the launcher kills the whole service tree; `startup/stop-local.ps1`/`startup/stop-local.sh` remains available to stop the stack from another terminal.
 
-On first start, open the dashboard (`http://127.0.0.1:8501`) or the Android app and create your local account: one username and a 4–12 digit PIN. The dashboard and the Android app share the same account, so you can create it in either one and log in with the same username and PIN in the other. Only a salted PBKDF2 hash of the PIN is stored in `local_data/account.json` (mode `0600`), and `POST /api/register` is only open while no account exists. Forgot the PIN? Delete `local_data/account.json` and create a new account; your transaction data is unchanged (the Android app must then sign in again).
+On first start, open the dashboard (`http://127.0.0.1:8501`) or Android app and create one username and password. New passwords need at least 12 characters. The salted PBKDF2 password hash and stable user ID are stored in `finance.duckdb`; the same login works on each computer after its local database syncs with the Stash shared disk. Older `account.json` accounts are imported automatically and can be upgraded from the dashboard's **Change password** section.
 
-On home Wi-Fi the Android app finds the desktop automatically over UDP port `8502`; for Tailscale or blocked networks, enter the desktop address (`http://<laptop-ip>:8502`) in the app. See [MOBILE_APP.md](MOBILE_APP.md) for connecting the phone, the account details, and APK build instructions.
+Each computer keeps its own local DuckDB copy and syncs it with the Stash copy configured in `database-sync.json`. Independent changes to different transactions or fields are merged automatically. If both copies changed the same field differently, syncing stops and reports the affected table/key while preserving both database files for review. Statement-file tracking is scoped by a per-computer device ID, so a machine only removes transactions from its own missing statement files.
+
+On home Wi-Fi the Android app discovers all available desktops over UDP port `8502` and connects to a responding computer. Sync requests can switch to another discovered desktop if the active one is unavailable. For Tailscale or blocked networks, enter a desktop address (`http://<laptop-ip>:8502`) in the app. See [MOBILE_APP.md](MOBILE_APP.md) for connection details and APK build instructions.
 
 ## Daily use
 
@@ -178,11 +182,19 @@ Transactions without a category supplied by the source file are categorized from
 
 The editable rules are stored in `local_data/category_rules.json`. Each rule has a name, a `category_id`, and one or more description keywords. The watcher reloads this file every cycle, so saving a rule change automatically recategorizes existing transactions and refreshes Google Sheets. A category explicitly supplied in a CSV always takes precedence over an inferred category. Statement files are not modified or reparsed when category rules change.
 
-You can also override a category manually. In the dashboard, click a spending category bar to open its transaction drilldown, then change the **Category** cell for a transaction to move it to another category. Manual overrides take precedence over CSV categories and keyword rules, survive watcher recategorization and Up sync, and update the charts immediately. For Up transactions, overrides are stored in the Google Drive snapshot as well, so other computers using the same Drive folder receive them.
+You can also override a category manually. In the dashboard, click a spending category bar to open its transaction drilldown, then change the **Category** cell for a transaction. The change applies to every existing transaction for that vendor across the household, matching the counterparty or, when that is missing, the exact description. Manual overrides take precedence over CSV categories and keyword rules, survive watcher recategorization and Up sync, and update the charts immediately. For Up transactions, overrides are stored in the Google Drive snapshot as well, so other computers using the same Drive folder receive them.
 
-## Backups and privacy
+## Database sync, backups, and privacy
 
-All transaction data and extracted statement content remain on this computer. Back up the entire `local_data` folder periodically. Do not store banking passwords, card CVVs, identity documents, or encryption passwords in the folder.
+The working database lives on the computer at `local_data/finance.duckdb` by default. To keep a synchronized copy on another disk, create `local_data/database-sync.json` with an absolute remote path:
+
+```json
+{"remote_path": "/path/to/shared-disk/finance.duckdb"}
+```
+
+The dashboard, watcher, and phone API compare the local and remote database copies at startup and during ingestion. Sync compares file hashes with a saved common version instead of relying on modification times. If one copy changed since the last sync, it safely replaces the unchanged copy. If the stash disk is unavailable, the app keeps using the local database and syncs when the disk is available again. If both copies changed independently, sync stops and reports a conflict while preserving both files. `database-sync-state.json` is created locally to record this computer's last common version. Each computer using the shared database needs its own local data folder and sync configuration. On a new computer, configure the remote path before the first database bootstrap so the existing remote copy is downloaded. You can override the local working path with `FINANCE_DATABASE_PATH` or the remote path with `FINANCE_REMOTE_DATABASE_PATH`.
+
+DuckDB coordinates concurrent writers with file locks. Do not open the shared copy directly from multiple computers or operating systems; each computer should use its local working copy and let the tracker sync the shared copy. Back up both `local_data` and the external database periodically. Do not store banking passwords, card CVVs, identity documents, or encryption passwords in either location.
 
 DuckDB is a dedicated embedded analytical database. If the tracker later outgrows one computer, the canonical schema and deterministic transaction IDs make migration to PostgreSQL or BigQuery straightforward.
 

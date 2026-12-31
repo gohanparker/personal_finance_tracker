@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import secrets
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -32,6 +33,13 @@ logger = logging.getLogger("finance-local-ingestion")
 
 ACCOUNTS_DIR_NAME = "accounts"
 LEGACY_INBOX_DIR_NAME = "Inbox"
+DATABASE_LOCATION_FILE_NAME = "database-location.json"
+DATABASE_PATH_ENV = "FINANCE_DATABASE_PATH"
+DATABASE_SYNC_CONFIG_FILE_NAME = "database-sync.json"
+DATABASE_SYNC_STATE_FILE_NAME = "database-sync-state.json"
+DATABASE_SYNC_BASE_FILE_NAME = "database-sync-base.duckdb"
+DEVICE_ID_FILE_NAME = "device-id.json"
+REMOTE_DATABASE_PATH_ENV = "FINANCE_REMOTE_DATABASE_PATH"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ACCOUNT_FOLDERS_PATH = REPO_ROOT / "account_folders.json"
 ACCOUNT_FOLDERS_ENV = "FINANCE_ACCOUNT_FOLDERS_FILE"
@@ -185,7 +193,82 @@ class LocalSettings:
 
     @property
     def database_path(self) -> Path:
+        configured_path = os.environ.get(DATABASE_PATH_ENV, "").strip()
+        if configured_path:
+            path = Path(configured_path).expanduser().resolve()
+            if not path.parent.is_dir():
+                raise FileNotFoundError(
+                    f"Local finance database folder is unavailable: {path.parent}"
+                )
+            return path
         return self.data_dir / "finance.duckdb"
+
+    @property
+    def device_id(self) -> str:
+        path = self.data_dir / DEVICE_ID_FILE_NAME
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            value = payload.get("device_id") if isinstance(payload, dict) else None
+            if isinstance(value, str) and re.fullmatch(r"[0-9a-f-]{36}", value):
+                return value
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+        value = str(uuid.uuid4())
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            temporary.write_text(json.dumps({"device_id": value}, indent=2) + "\n", encoding="utf-8")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return value
+
+    @property
+    def remote_database_path(self) -> Path | None:
+        configured_path = os.environ.get(REMOTE_DATABASE_PATH_ENV, "").strip()
+        sync_config = self.data_dir / DATABASE_SYNC_CONFIG_FILE_NAME
+        if not configured_path and sync_config.exists():
+            try:
+                config = json.loads(sync_config.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    f"Database sync configuration is not valid: {sync_config}"
+                ) from exc
+            if not isinstance(config, dict):
+                raise ValueError(
+                    f"Database sync configuration must be an object: {sync_config}"
+                )
+            value = config.get("remote_path")
+            if value is not None and not isinstance(value, str):
+                raise ValueError(
+                    "Database sync configuration 'remote_path' must be a string: "
+                    f"{sync_config}"
+                )
+            configured_path = value.strip() if isinstance(value, str) else ""
+
+        if not configured_path and not sync_config.exists():
+            legacy_location = self.data_dir / DATABASE_LOCATION_FILE_NAME
+            if legacy_location.exists():
+                try:
+                    location = json.loads(legacy_location.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise ValueError(
+                        f"Database location file is not valid: {legacy_location}"
+                    ) from exc
+                if (
+                    not isinstance(location, dict)
+                    or not isinstance(location.get("path"), str)
+                    or not location["path"].strip()
+                ):
+                    raise ValueError(
+                        "Database location file must contain a string 'path': "
+                        f"{legacy_location}"
+                    )
+                configured_path = location["path"].strip()
+
+        if not configured_path:
+            return None
+        return Path(configured_path).expanduser().resolve()
 
     @property
     def category_rules_path(self) -> Path:
@@ -268,6 +351,23 @@ class LocalDatabase:
                   PRIMARY KEY (household_id, source_path)
                 );
 
+                CREATE TABLE IF NOT EXISTS inbox_file_sources (
+                  household_id VARCHAR NOT NULL,
+                  device_id VARCHAR NOT NULL,
+                  source_path VARCHAR NOT NULL,
+                  file_name VARCHAR NOT NULL,
+                  file_size_bytes BIGINT,
+                  file_sha256 VARCHAR,
+                  status VARCHAR NOT NULL,
+                  parser VARCHAR,
+                  transaction_count BIGINT NOT NULL,
+                  error_code VARCHAR,
+                  error_message VARCHAR,
+                  source_modified_at TIMESTAMPTZ,
+                  synced_at TIMESTAMPTZ NOT NULL,
+                  PRIMARY KEY (household_id, device_id, source_path)
+                );
+
                 CREATE TABLE IF NOT EXISTS transaction_category_assignments (
                   transaction_id VARCHAR PRIMARY KEY,
                   category_id VARCHAR NOT NULL,
@@ -335,8 +435,24 @@ class LocalDatabase:
                   error_code,
                   error_message,
                   0::BIGINT AS processing_seconds
-                FROM inbox_files;
+                FROM inbox_file_sources;
                 """
+            )
+            connection.execute(
+                """
+                INSERT INTO inbox_file_sources
+                SELECT old.household_id, ?, old.source_path, old.file_name,
+                       old.file_size_bytes, old.file_sha256, old.status, old.parser,
+                       old.transaction_count, old.error_code, old.error_message,
+                       old.source_modified_at, old.synced_at
+                FROM inbox_files old
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM inbox_file_sources current
+                  WHERE current.household_id = old.household_id
+                    AND current.source_path = old.source_path
+                )
+                """,
+                [self.settings.device_id],
             )
 
     def file_is_unchanged(self, source_file: Path, file_sha256: str) -> bool:
@@ -344,11 +460,11 @@ class LocalDatabase:
             row = connection.execute(
                 """
                 SELECT 1
-                FROM inbox_files
-                WHERE household_id = ? AND source_path = ? AND file_sha256 = ?
+                FROM inbox_file_sources
+                WHERE household_id = ? AND device_id = ? AND source_path = ? AND file_sha256 = ?
                 LIMIT 1
                 """,
-                [self.settings.household_id, str(source_file.resolve()), file_sha256],
+                [self.settings.household_id, self.settings.device_id, str(source_file.resolve()), file_sha256],
             ).fetchone()
         return row is not None
 
@@ -359,10 +475,10 @@ class LocalDatabase:
                 SELECT source_path, file_name, file_size_bytes, file_sha256, status,
                        parser, transaction_count, error_code, error_message,
                        source_modified_at
-                FROM inbox_files
-                WHERE household_id = ?
+                FROM inbox_file_sources
+                WHERE household_id = ? AND device_id = ?
                 """,
-                [self.settings.household_id],
+                [self.settings.household_id, self.settings.device_id],
             ).fetchall()
         columns = (
             "source_path", "file_name", "file_size_bytes", "file_sha256", "status",
@@ -460,9 +576,13 @@ class LocalDatabase:
             try:
                 transaction_ids = list(normalized)
                 placeholders = ", ".join("?" for _ in transaction_ids)
+                vendor_expression = (
+                    "COALESCE(NULLIF(LOWER(TRIM(counterparty)), ''), "
+                    "NULLIF(LOWER(TRIM(description)), ''))"
+                )
                 rows = connection.execute(
                     f"""
-                    SELECT transaction_id
+                    SELECT transaction_id, {vendor_expression} AS vendor_key
                     FROM transactions
                     WHERE household_id = ? AND transaction_id IN ({placeholders})
                     """,
@@ -475,7 +595,42 @@ class LocalDatabase:
                         "Transaction not found in this household: "
                         + ", ".join(missing[:3])
                     )
-                for transaction_id, category_id in normalized.items():
+
+                vendor_categories: dict[str, str] = {}
+                for transaction_id, vendor_key in rows:
+                    if vendor_key is None:
+                        continue
+                    category_id = normalized[str(transaction_id)]
+                    vendor_key = str(vendor_key)
+                    existing_category = vendor_categories.get(vendor_key)
+                    if (
+                        existing_category is not None
+                        and existing_category != category_id
+                    ):
+                        raise ValueError(
+                            "Transactions from the same vendor must use the same category."
+                        )
+                    vendor_categories[vendor_key] = category_id
+
+                expanded = dict(normalized)
+                if vendor_categories:
+                    vendor_keys = list(vendor_categories)
+                    vendor_placeholders = ", ".join("?" for _ in vendor_keys)
+                    matching_rows = connection.execute(
+                        f"""
+                        SELECT transaction_id, {vendor_expression} AS vendor_key
+                        FROM transactions
+                        WHERE household_id = ?
+                          AND {vendor_expression} IN ({vendor_placeholders})
+                        """,
+                        [self.settings.household_id, *vendor_keys],
+                    ).fetchall()
+                    for transaction_id, vendor_key in matching_rows:
+                        expanded[str(transaction_id)] = vendor_categories[
+                            str(vendor_key)
+                        ]
+
+                for transaction_id, category_id in expanded.items():
                     connection.execute(
                         """
                         INSERT OR REPLACE INTO transaction_category_overrides
@@ -487,7 +642,7 @@ class LocalDatabase:
             except Exception:
                 connection.rollback()
                 raise
-        return len(normalized)
+        return len(expanded)
 
     def sync_api_category_overrides(
         self,
@@ -761,11 +916,17 @@ class LocalDatabase:
                 existing_owner = connection.execute(
                     """
                     SELECT 1
-                    FROM inbox_files
+                    FROM inbox_file_sources
                     WHERE household_id = ? AND file_sha256 = ? AND status = 'processed'
+                      AND NOT (device_id = ? AND source_path = ?)
                     LIMIT 1
                     """,
-                    [self.settings.household_id, file_sha256],
+                    [
+                        self.settings.household_id,
+                        file_sha256,
+                        self.settings.device_id,
+                        str(source_file.resolve()),
+                    ],
                 ).fetchone()
                 status = "duplicate" if existing_owner else "processed"
 
@@ -900,10 +1061,10 @@ class LocalDatabase:
         state = connection.execute(
             """
             SELECT file_sha256, status
-            FROM inbox_files
-            WHERE household_id = ? AND source_path = ?
-            """,
-            [self.settings.household_id, source_path],
+                FROM inbox_file_sources
+                WHERE household_id = ? AND device_id = ? AND source_path = ?
+                """,
+                [self.settings.household_id, self.settings.device_id, source_path],
         ).fetchone()
         if state is None:
             return
@@ -913,13 +1074,18 @@ class LocalDatabase:
             replacement = connection.execute(
                 """
                 SELECT source_path
-                FROM inbox_files
-                WHERE household_id = ? AND file_sha256 = ? AND status = 'duplicate'
-                  AND source_path <> ?
+                FROM inbox_file_sources
+                WHERE household_id = ? AND file_sha256 = ? AND status IN ('processed', 'duplicate')
+                  AND NOT (device_id = ? AND source_path = ?)
                 ORDER BY source_path
                 LIMIT 1
                 """,
-                [self.settings.household_id, file_sha256, source_path],
+                [
+                    self.settings.household_id,
+                    file_sha256,
+                    self.settings.device_id,
+                    source_path,
+                ],
             ).fetchone()
             old_uri = Path(source_path).resolve().as_uri()
             if replacement:
@@ -931,11 +1097,11 @@ class LocalDatabase:
                 )
                 connection.execute(
                     """
-                    UPDATE inbox_files
+                    UPDATE inbox_file_sources
                     SET status = 'processed', synced_at = ?
-                    WHERE household_id = ? AND source_path = ?
+                    WHERE household_id = ? AND device_id = ? AND source_path = ?
                     """,
-                    [datetime.now(timezone.utc), self.settings.household_id, replacement_path],
+                    [datetime.now(timezone.utc), self.settings.household_id, self.settings.device_id, replacement_path],
                 )
             else:
                 connection.execute(
@@ -944,8 +1110,8 @@ class LocalDatabase:
                 )
 
         connection.execute(
-            "DELETE FROM inbox_files WHERE household_id = ? AND source_path = ?",
-            [self.settings.household_id, source_path],
+            "DELETE FROM inbox_file_sources WHERE household_id = ? AND device_id = ? AND source_path = ?",
+            [self.settings.household_id, self.settings.device_id, source_path],
         )
 
     def _upsert_current_file(
@@ -963,12 +1129,13 @@ class LocalDatabase:
         stat = source_file.stat()
         connection.execute(
             """
-            INSERT OR REPLACE INTO inbox_files VALUES (
-              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            INSERT OR REPLACE INTO inbox_file_sources VALUES (
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             """,
             [
                 self.settings.household_id,
+                self.settings.device_id,
                 str(source_file.resolve()),
                 _accounts_relative_name(source_file, self.settings.accounts_dir),
                 stat.st_size,
@@ -1059,6 +1226,9 @@ class LocalIngestionPipeline:
         self.settings = settings
         self.settings.ensure_directories()
         self._restore_legacy_files()
+        from scripts.database_sync import sync_database_copies
+
+        self.database_sync_result = sync_database_copies(settings)
         self.database = LocalDatabase(settings)
         self.database.bootstrap()
 
@@ -1070,6 +1240,9 @@ class LocalIngestionPipeline:
                     logger.info("Restored legacy file to accounts: %s", restored.name)
 
     def run_once(self) -> dict[str, int]:
+        from scripts.database_sync import sync_database_copies
+
+        self.database_sync_result = sync_database_copies(self.settings)
         summary = {
             "seen": 0,
             "processed": 0,
@@ -1147,6 +1320,9 @@ class LocalIngestionPipeline:
             except Exception:
                 summary["sheets_export_errors"] = 1
                 logger.exception("Google Sheets export failed; local data remains current")
+        self.database_sync_result = sync_database_copies(self.settings)
+        if self.database_sync_result.action in {"local_to_remote", "remote_to_local"}:
+            logger.info("Database sync: %s", self.database_sync_result.message)
         return summary
 
     def _drain_manual_entries(self, summary: dict[str, int]) -> None:
@@ -1507,7 +1683,14 @@ def main() -> int:
         default_currency=args.currency.strip().upper(),
         account_folders=account_folders,
     )
-    pipeline = LocalIngestionPipeline(settings)
+    from scripts.database_lock import DatabaseBusyError
+    from scripts.database_sync import DatabaseSyncError
+
+    try:
+        pipeline = LocalIngestionPipeline(settings)
+    except (DatabaseBusyError, DatabaseSyncError, OSError, ValueError) as exc:
+        logger.error("Database sync needs attention: %s", exc)
+        return 2
 
     if args.once:
         logger.info("Run summary: %s", pipeline.run_once())
@@ -1521,7 +1704,11 @@ def main() -> int:
             if up_interval and time.monotonic() >= next_up_sync:
                 next_up_sync = time.monotonic() + up_interval
                 _sync_up_if_configured(settings, args.up_account_id)
-            summary = pipeline.run_once()
+            try:
+                summary = pipeline.run_once()
+            except (DatabaseBusyError, DatabaseSyncError, OSError, ValueError) as exc:
+                logger.error("Database sync needs attention: %s", exc)
+                return 2
             if any(
                 summary[key]
                 for key in ("seen", "removed", "manual_added", "manual_invalid", "errors")

@@ -4,23 +4,26 @@ import hashlib
 import hmac
 import json
 import logging
-import os
 import re
 import secrets
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import duckdb
+
+from scripts.database_lock import open_database
+
 
 logger = logging.getLogger("finance-local-accounts")
 
-ACCOUNT_FILE_NAME = "account.json"
+ACCOUNT_FILE_NAME = "account.json"  # legacy migration source only
 ACCOUNT_FILE_VERSION = 1
 PBKDF2_ITERATIONS = 200_000
-PIN_SALT_BYTES = 16
+PASSWORD_SALT_BYTES = 16
 USERNAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
-PIN_PATTERN = re.compile(r"^[0-9]{4,12}$")
 SALT_HEX_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 HASH_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 MIN_ITERATIONS = 1_000
@@ -30,15 +33,17 @@ USERNAME_HINT = (
     "Username must be 3 to 32 characters using letters, numbers, dots, dashes or "
     "underscores, starting with a letter or number."
 )
-PIN_HINT = "PIN must be 4 to 12 digits."
+PASSWORD_MIN_LENGTH = 12
+PASSWORD_MAX_LENGTH = 128
+PASSWORD_HINT = f"Password must be {PASSWORD_MIN_LENGTH} to {PASSWORD_MAX_LENGTH} characters."
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _derive_pin(pin: str, salt: bytes, iterations: int) -> bytes:
-    return hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, iterations)
+def _derive_password(password: str, salt: bytes, iterations: int) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
 
 
 class AccountError(Exception):
@@ -52,7 +57,7 @@ class AccountError(Exception):
 class AccountExistsError(AccountError):
     def __init__(
         self,
-        message: str = "An account already exists on this desktop. Log in instead.",
+        message: str = "An account already exists for this finance database. Log in instead.",
     ):
         super().__init__("account_exists", message, 409)
 
@@ -66,37 +71,37 @@ def normalize_username(raw: Any) -> str:
     return username
 
 
-def validate_pin(raw: Any) -> str:
+def validate_password(raw: Any) -> str:
     if not isinstance(raw, str):
-        raise AccountError("invalid_pin", PIN_HINT, 400)
-    pin = raw.strip()
-    if not PIN_PATTERN.fullmatch(pin):
-        raise AccountError("invalid_pin", PIN_HINT, 400)
-    return pin
+        raise AccountError("invalid_password", PASSWORD_HINT, 400)
+    password = raw
+    if not PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH:
+        raise AccountError("invalid_password", PASSWORD_HINT, 400)
+    return password
 
 
 @dataclass(frozen=True)
 class Account:
+    user_id: str
     username: str
-    pin_salt: str
-    pin_hash: str
-    pin_iterations: int
+    password_salt: str
+    password_hash: str
+    password_iterations: int
     created_at: str
     updated_at: str
+    household_id: str = "home"
 
     @property
     def fingerprint(self) -> str:
         material = (
-            f"finance-account-v1:{self.username}:{self.pin_salt}:"
-            f"{self.pin_hash}:{self.pin_iterations}"
+            f"finance-account-v2:{self.user_id}:{self.username}:{self.password_salt}:"
+            f"{self.password_hash}:{self.password_iterations}:{self.household_id}"
         )
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
-def _account_from_payload(payload: Any) -> Account | None:
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("version") != ACCOUNT_FILE_VERSION:
+def _legacy_account_from_payload(payload: Any) -> dict[str, Any] | None:
+    if not isinstance(payload, dict) or payload.get("version") != ACCOUNT_FILE_VERSION:
         return None
     username = payload.get("username")
     pin_salt = payload.get("pin_salt")
@@ -114,49 +119,146 @@ def _account_from_payload(payload: Any) -> Account | None:
         or not MIN_ITERATIONS <= iterations <= MAX_ITERATIONS
     ):
         return None
-    created_at = payload.get("created_at")
-    updated_at = payload.get("updated_at")
+    return {
+        "username": username,
+        "pin_salt": pin_salt,
+        "pin_hash": pin_hash,
+        "pin_iterations": iterations,
+        "created_at": payload.get("created_at") or _now_iso(),
+        "updated_at": payload.get("updated_at") or _now_iso(),
+    }
+
+
+def _account_from_row(row: tuple[Any, ...]) -> Account:
     return Account(
-        username=username,
-        pin_salt=pin_salt,
-        pin_hash=pin_hash,
-        pin_iterations=iterations,
-        created_at=created_at if isinstance(created_at, str) else "",
-        updated_at=updated_at if isinstance(updated_at, str) else "",
+        user_id=str(row[0]),
+        username=str(row[1]),
+        password_salt=str(row[2]),
+        password_hash=str(row[3]),
+        password_iterations=int(row[4]),
+        created_at=str(row[5]),
+        updated_at=str(row[6]),
+        household_id=str(row[7]),
     )
 
 
 class AccountStore:
-    """One local username + PIN account stored in ``<data_dir>/account.json``.
+    """User and mobile-session records stored in the synchronized DuckDB file.
 
-    The store reads the file on every call so the desktop dashboard and the phone
-    API (separate processes) always agree on the current account and fingerprint.
+    ``account.json`` is read once as a migration source for installations made
+    before accounts were moved into the shared database. New account records and
+    session rows travel with every successful database sync.
     """
 
-    def __init__(self, data_dir: Path, *, iterations: int = PBKDF2_ITERATIONS):
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        database_path: Path | None = None,
+        iterations: int = PBKDF2_ITERATIONS,
+    ):
         if not isinstance(iterations, int) or not MIN_ITERATIONS <= iterations <= MAX_ITERATIONS:
             raise ValueError("iterations must be between 1,000 and 10,000,000")
         self.data_dir = Path(data_dir)
-        self.path = self.data_dir / ACCOUNT_FILE_NAME
+        self.path = Path(database_path) if database_path is not None else self.data_dir / "finance.duckdb"
+        self.legacy_path = self.data_dir / ACCOUNT_FILE_NAME
         self.iterations = iterations
 
-    def load(self) -> Account | None:
+    @staticmethod
+    def _ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_users (
+              user_id VARCHAR PRIMARY KEY,
+              username VARCHAR NOT NULL,
+              username_key VARCHAR NOT NULL UNIQUE,
+              password_salt VARCHAR NOT NULL,
+              password_hash VARCHAR NOT NULL,
+              password_iterations INTEGER NOT NULL,
+              household_id VARCHAR NOT NULL,
+              created_at VARCHAR NOT NULL,
+              updated_at VARCHAR NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_sessions (
+              token_sha256 VARCHAR PRIMARY KEY,
+              user_id VARCHAR NOT NULL,
+              account_fingerprint VARCHAR NOT NULL,
+              expires_at DOUBLE NOT NULL,
+              created_at VARCHAR NOT NULL
+            )
+            """
+        )
+
+    def _migrate_legacy_locked(self, connection: duckdb.DuckDBPyConnection) -> None:
+        count = connection.execute("SELECT COUNT(*) FROM app_users").fetchone()[0]
+        if count:
+            return
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            payload = json.loads(self.legacy_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return None
-        except (OSError, UnicodeDecodeError) as exc:
-            logger.warning("Could not read account file %s (%s)", self.path, exc)
-            return None
+            return
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.warning("Could not migrate legacy account file %s (%s)", self.legacy_path, exc)
+            return
+        legacy = _legacy_account_from_payload(payload)
+        if legacy is None:
+            logger.warning("Ignoring malformed legacy account file %s", self.legacy_path)
+            return
+        user_id = str(uuid.uuid4())
+        connection.execute(
+            """
+            INSERT INTO app_users VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                user_id,
+                legacy["username"],
+                legacy["username"].lower(),
+                legacy["pin_salt"],
+                legacy["pin_hash"],
+                legacy["pin_iterations"],
+                "home",
+                legacy["created_at"],
+                legacy["updated_at"],
+            ],
+        )
+        logger.info("Migrated legacy account %s into %s", legacy["username"], self.path)
+
+    def _connect(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        return open_database(self.path)
+
+    def load(self, raw_username: Any | None = None) -> Account | None:
         try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            logger.warning("Ignoring invalid account file %s (%s)", self.path, exc)
+            with self._connect() as connection:
+                self._ensure_schema(connection)
+                self._migrate_legacy_locked(connection)
+                if raw_username is None:
+                    row = connection.execute(
+                        """
+                        SELECT user_id, username, password_salt, password_hash, password_iterations,
+                               created_at, updated_at, household_id
+                        FROM app_users ORDER BY created_at, user_id LIMIT 1
+                        """
+                    ).fetchone()
+                elif not isinstance(raw_username, str):
+                    return None
+                else:
+                    row = connection.execute(
+                        """
+                        SELECT user_id, username, password_salt, password_hash, password_iterations,
+                               created_at, updated_at, household_id
+                        FROM app_users WHERE username_key = ? LIMIT 1
+                        """,
+                        [raw_username.strip().lower()],
+                    ).fetchone()
+        except (OSError, duckdb.Error) as exc:
+            logger.warning("Could not read account database %s (%s)", self.path, exc)
             return None
-        account = _account_from_payload(payload)
-        if account is None:
-            logger.warning("Ignoring malformed account file %s", self.path)
-        return account
+        return _account_from_row(row) if row else None
 
     def is_configured(self) -> bool:
         return self.load() is not None
@@ -165,61 +267,127 @@ class AccountStore:
         account = self.load()
         return account.fingerprint if account is not None else ""
 
-    def create(self, raw_username: Any, raw_pin: Any) -> Account:
-        if self.load() is not None:
-            raise AccountExistsError()
+    def create(self, raw_username: Any, raw_password: Any) -> Account:
         username = normalize_username(raw_username)
-        pin = validate_pin(raw_pin)
-        salt = secrets.token_bytes(PIN_SALT_BYTES)
-        derived = _derive_pin(pin, salt, self.iterations)
+        password = validate_password(raw_password)
+        salt = secrets.token_bytes(PASSWORD_SALT_BYTES)
+        derived = _derive_password(password, salt, self.iterations)
         now = _now_iso()
         account = Account(
+            user_id=str(uuid.uuid4()),
             username=username,
-            pin_salt=salt.hex(),
-            pin_hash=derived.hex(),
-            pin_iterations=self.iterations,
+            password_salt=salt.hex(),
+            password_hash=derived.hex(),
+            password_iterations=self.iterations,
             created_at=now,
             updated_at=now,
         )
-        payload = {
-            "version": ACCOUNT_FILE_VERSION,
-            "username": account.username,
-            "pin_salt": account.pin_salt,
-            "pin_hash": account.pin_hash,
-            "pin_iterations": account.pin_iterations,
-            "created_at": account.created_at,
-            "updated_at": account.updated_at,
-        }
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_name(f".{self.path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-        try:
-            tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            self._migrate_legacy_locked(connection)
+            if connection.execute("SELECT 1 FROM app_users LIMIT 1").fetchone():
+                raise AccountExistsError()
             try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp_path, self.path)
-        finally:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        logger.info("Created local account %s in %s", account.username, self.path)
+                connection.execute(
+                    "INSERT INTO app_users VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        account.user_id,
+                        account.username,
+                        account.username,
+                        account.password_salt,
+                        account.password_hash,
+                        account.password_iterations,
+                        account.household_id,
+                        account.created_at,
+                        account.updated_at,
+                    ],
+                )
+            except duckdb.ConstraintException as exc:
+                raise AccountExistsError() from exc
+        logger.info("Created shared-database account %s in %s", account.username, self.path)
         return account
 
-    def authenticate(self, raw_username: Any, raw_pin: Any) -> bool:
-        if not isinstance(raw_username, str) or not isinstance(raw_pin, str):
+    def authenticate(self, raw_username: Any, raw_password: Any) -> bool:
+        if not isinstance(raw_username, str) or not isinstance(raw_password, str):
             return False
         username = raw_username.strip().lower()
-        pin = raw_pin.strip()
-        if len(username) > 128 or len(pin) > 128:
+        password = raw_password
+        if len(username) > 128 or len(password) > PASSWORD_MAX_LENGTH:
             return False
-        account = self.load()
+        account = self.load(username)
         if account is None:
             return False
-        derived = _derive_pin(pin, bytes.fromhex(account.pin_salt), account.pin_iterations)
-        username_ok = hmac.compare_digest(
-            account.username.encode("utf-8"), username.encode("utf-8")
+        derived = _derive_password(
+            password,
+            bytes.fromhex(account.password_salt),
+            account.password_iterations,
         )
-        pin_ok = hmac.compare_digest(derived, bytes.fromhex(account.pin_hash))
-        return bool(username_ok and pin_ok)
+        username_ok = hmac.compare_digest(account.username.encode("utf-8"), username.encode("utf-8"))
+        password_ok = hmac.compare_digest(derived, bytes.fromhex(account.password_hash))
+        return bool(username_ok and password_ok)
+
+    def change_password(self, raw_username: Any, old_password: Any, new_password: Any) -> Account:
+        if not self.authenticate(raw_username, old_password):
+            raise AccountError("invalid_credentials", "Current password is incorrect.", 401)
+        username = normalize_username(raw_username)
+        password = validate_password(new_password)
+        salt = secrets.token_bytes(PASSWORD_SALT_BYTES)
+        derived = _derive_password(password, salt, self.iterations)
+        now = _now_iso()
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            row = connection.execute(
+                "SELECT user_id, created_at, household_id FROM app_users WHERE username_key = ?",
+                [username],
+            ).fetchone()
+            if row is None:
+                raise AccountError("account_not_found", "Account was not found.", 404)
+            user_id, created_at, household_id = row
+            connection.execute(
+                """
+                UPDATE app_users
+                SET password_salt = ?, password_hash = ?, password_iterations = ?, updated_at = ?
+                WHERE user_id = ?
+                """,
+                [salt.hex(), derived.hex(), self.iterations, now, user_id],
+            )
+            connection.execute("DELETE FROM app_sessions WHERE user_id = ?", [user_id])
+        updated = self.load(username)
+        if updated is None:
+            raise AccountError("account_not_found", "Account was not found.", 404)
+        return updated
+
+    def save_session(self, token_hash: str, account: Account, expires_at: float) -> None:
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            connection.execute(
+                "INSERT OR REPLACE INTO app_sessions VALUES (?, ?, ?, ?, ?)",
+                [token_hash, account.user_id, account.fingerprint, expires_at, _now_iso()],
+            )
+
+    def session_is_valid(self, token_hash: str, now: float) -> bool:
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            row = connection.execute(
+                """
+                SELECT s.expires_at, s.account_fingerprint, u.user_id, u.username,
+                       u.password_salt, u.password_hash, u.password_iterations, u.created_at,
+                       u.updated_at, u.household_id
+                FROM app_sessions s JOIN app_users u ON u.user_id = s.user_id
+                WHERE s.token_sha256 = ? LIMIT 1
+                """,
+                [token_hash],
+            ).fetchone()
+            if row is None:
+                return False
+            expires_at, fingerprint, user_id, username, salt, password_hash, iterations, created, updated, household = row
+            if float(expires_at) <= now:
+                connection.execute("DELETE FROM app_sessions WHERE token_sha256 = ?", [token_hash])
+                return False
+            account = Account(str(user_id), str(username), str(salt), str(password_hash), int(iterations), str(created), str(updated), str(household))
+            return account.fingerprint == fingerprint
+
+    def revoke_session(self, token_hash: str) -> None:
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            connection.execute("DELETE FROM app_sessions WHERE token_sha256 = ?", [token_hash])

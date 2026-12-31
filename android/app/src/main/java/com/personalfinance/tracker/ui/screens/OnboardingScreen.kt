@@ -57,11 +57,11 @@ import com.personalfinance.tracker.ui.components.NoticeTone
 @Composable
 fun OnboardingScreen(
     state: Gate.Onboarding,
-    onSubmit: (AuthAction, rawUrl: String, username: String, pin: String) -> Unit,
+    onSubmit: (AuthAction, rawUrl: String, username: String, password: String) -> Unit,
     onFindDesktop: () -> Unit,
 ) {
     var username by rememberSaveable { mutableStateOf(state.prefillUsername) }
-    var pin by rememberSaveable { mutableStateOf("") }
+    var password by rememberSaveable { mutableStateOf("") }
     var url by rememberSaveable { mutableStateOf(state.prefillUrl) }
     var urlTouched by rememberSaveable { mutableStateOf(false) }
     var showAddress by rememberSaveable { mutableStateOf(state.manualAddressRequired) }
@@ -79,7 +79,7 @@ fun OnboardingScreen(
     val busy = state.busyAction != null
 
     fun submit(action: AuthAction) {
-        if (!busy) onSubmit(action, url, username, pin)
+        if (!busy) onSubmit(action, url, username, password)
     }
 
     Box(
@@ -138,7 +138,7 @@ fun OnboardingScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Use the username and PIN for your desktop account. If this desktop has no account yet, tap Create account to make one — the same username and PIN then works in the desktop dashboard. Your PIN is never stored on this phone.",
+                        text = "Use the same username and password on every desktop and this phone. If your shared database has no account yet, tap Create account. Passwords for new accounts need at least 12 characters; your password is not stored on this phone.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -250,19 +250,19 @@ fun OnboardingScreen(
                     )
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
-                        value = pin,
-                        onValueChange = { value -> pin = value.filter { it.isDigit() }.take(12) },
+                        value = password,
+                        onValueChange = { password = it.take(128) },
                         modifier = Modifier.fillMaxWidth(),
                         enabled = !busy,
                         singleLine = true,
-                        label = { Text("PIN") },
-                        placeholder = { Text("4 to 12 digits") },
+                        label = { Text("Password") },
+                        placeholder = { Text("12+ characters for new accounts") },
                         leadingIcon = {
                             Icon(imageVector = Icons.Rounded.Lock, contentDescription = null)
                         },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.NumberPassword,
+                            keyboardType = KeyboardType.Password,
                             imeAction = ImeAction.Done,
                         ),
                         keyboardActions = KeyboardActions(onDone = { submit(AuthAction.LOGIN) }),
@@ -284,7 +284,7 @@ fun OnboardingScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(52.dp),
-                        enabled = !busy,
+                        enabled = !busy && !state.discovering,
                         shape = RoundedCornerShape(14.dp),
                     ) {
                         if (state.busyAction == AuthAction.LOGIN) {
@@ -305,7 +305,7 @@ fun OnboardingScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(52.dp),
-                        enabled = !busy,
+                        enabled = !busy && !state.discovering,
                         shape = RoundedCornerShape(14.dp),
                     ) {
                         if (state.busyAction == AuthAction.REGISTER) {
