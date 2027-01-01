@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import socket
@@ -13,7 +14,7 @@ from pathlib import Path
 import duckdb
 
 from scripts.local_accounts import ACCOUNT_FILE_NAME, AccountStore
-from scripts.local_ingestion import LocalIngestionPipeline, LocalSettings
+from scripts.local_ingestion import LocalDatabase, LocalIngestionPipeline, LocalSettings
 from scripts.mobile_api import (
     DISCOVERY_REQUEST,
     DISCOVERY_SERVICE,
@@ -30,6 +31,38 @@ VALID_CSV = (
 )
 PASSWORD = "correct horse battery staple"
 OTHER_PASSWORD = "another secure password"
+
+
+def add_shared_account(
+    database_path: Path,
+    username: str,
+    password: str,
+    *,
+    user_id: str | None = None,
+    iterations: int = 1_000,
+) -> str:
+    username = username.strip().lower()
+    salt = hashlib.sha256(f"salt:{username}".encode("utf-8")).digest()[:16]
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations
+    ).hex()
+    user_id = user_id or f"user-{username}"
+    with duckdb.connect(str(database_path)) as connection:
+        connection.execute(
+            "INSERT INTO app_users VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                user_id,
+                username,
+                username,
+                salt.hex(),
+                digest,
+                iterations,
+                "home",
+                "2999-01-01T00:00:00+00:00",
+                "2999-01-01T00:00:00+00:00",
+            ],
+        )
+    return user_id
 
 
 class MobileApiTestCase(unittest.TestCase):
@@ -262,6 +295,32 @@ class MobileApiAuthTests(MobileApiTestCase):
             self.assertEqual(401, self.login("0000").status_code)
         self.assertEqual(200, self.login(PASSWORD).status_code)
 
+    def test_second_account_login_creates_session_for_authenticated_account(self):
+        zoe_id = add_shared_account(self.store.path, "zoe", OTHER_PASSWORD)
+        self.assertEqual("alex", self.store.load().username)
+
+        response = self.login(OTHER_PASSWORD, username="zoe")
+
+        self.assertEqual(200, response.status_code)
+        payload = response.get_json()
+        self.assertEqual("zoe", payload["username"])
+        self.assertEqual(zoe_id, payload["user_id"])
+        token = payload["token"]
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with duckdb.connect(str(self.store.path), read_only=True) as connection:
+            saved = connection.execute(
+                "SELECT user_id, account_fingerprint FROM app_sessions "
+                "WHERE token_sha256 = ?",
+                [token_hash],
+            ).fetchone()
+        self.assertEqual(zoe_id, saved[0])
+        self.assertEqual(self.store.load("zoe").fingerprint, saved[1])
+
+        headers = {"Authorization": f"Bearer {token}"}
+        self.assertEqual(200, self.client.get("/api/sync", headers=headers).status_code)
+        self.store.change_password("alex", PASSWORD, "a different long password")
+        self.assertEqual(200, self.client.get("/api/sync", headers=headers).status_code)
+
 
 class MobileApiAccountTests(unittest.TestCase):
     def setUp(self):
@@ -414,6 +473,62 @@ class MobileApiAccountTests(unittest.TestCase):
         self.assertEqual("amex_platinum", slugify(" Amex  Platinum "))
         self.assertEqual("everyday", slugify("Everyday"))
         self.assertEqual("", slugify("!!!"))
+
+
+class MobileApiOfflineSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.data_dir = root / "finance"
+        self.data_dir.mkdir()
+        self.stash_dir = root / "stash"
+        self.remote_path = self.stash_dir / "finance.duckdb"
+        (self.data_dir / "database-sync.json").write_text(
+            json.dumps({"remote_path": str(self.remote_path)}), encoding="utf-8"
+        )
+        self.settings = LocalSettings(data_dir=self.data_dir)
+        self.seed_dir = root / "seed"
+        self.seed_dir.mkdir()
+        LocalDatabase(LocalSettings(data_dir=self.seed_dir)).bootstrap()
+        AccountStore(self.seed_dir, iterations=1_000).create("alex", PASSWORD)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def login(self, password=PASSWORD, client=None, username="alex", **kwargs):
+        return (client or self.client).post(
+            "/api/login", json={"username": username, "password": password}, **kwargs
+        )
+
+    def test_offline_checks_do_not_create_empty_database_before_remote_returns(self):
+        app = create_app(self.data_dir)
+        client = app.test_client()
+
+        self.assertFalse(self.settings.database_path.exists())
+        self.assertFalse(client.get("/api/ping").get_json()["account_configured"])
+        self.assertFalse(self.settings.database_path.exists())
+
+        offline_login = self.login(password=PASSWORD, client=client)
+        self.assertEqual(409, offline_login.status_code)
+        self.assertEqual("account_not_setup", offline_login.get_json()["error"])
+        self.assertFalse(self.settings.database_path.exists())
+
+        self.stash_dir.mkdir()
+        seed_database = self.seed_dir / "finance.duckdb"
+        with duckdb.connect(str(seed_database)) as connection:
+            connection.execute("CHECKPOINT")
+        self.remote_path.write_bytes(seed_database.read_bytes())
+
+        login = self.login(password=PASSWORD, client=client)
+        self.assertEqual(200, login.status_code)
+        self.assertTrue(self.settings.database_path.exists())
+        token = login.get_json()["token"]
+        self.assertEqual(
+            200,
+            client.get(
+                "/api/sync", headers={"Authorization": f"Bearer {token}"}
+            ).status_code,
+        )
 
 
 class DiscoveryResponderTests(unittest.TestCase):

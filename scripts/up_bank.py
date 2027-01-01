@@ -27,7 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts import google_drive
 from scripts.database_lock import DatabaseBusyError, exclusive_file_lock, open_database
 from scripts.ingestion_models import ParsedTransaction
-from scripts.local_ingestion import LocalDatabase, LocalSettings
+from scripts.local_ingestion import LocalDatabase, LocalSettings, vendor_key_sql
 from scripts.transaction_categories import load_category_matcher, normalize_category_id
 
 
@@ -495,15 +495,18 @@ def build_up_snapshot(
         LocalDatabase(settings).bootstrap()
     with open_database(settings.database_path, read_only=True) as connection:
         cursor = connection.execute(
-            """
+            f"""
             SELECT v.transaction_id, v.transaction_date, v.account_id, v.description,
                    v.counterparty, v.category_input, v.category_id,
-                   o.category_id AS category_override, v.transaction_type,
-                   v.amount, v.signed_amount, v.currency, v.status, v.source_system,
-                   v.source_record_id, v.loaded_at
+                   COALESCE(o.category_id, vco.category_id) AS category_override,
+                   v.transaction_type, v.amount, v.signed_amount, v.currency,
+                   v.status, v.source_system, v.source_record_id, v.loaded_at
             FROM v_transactions v
             LEFT JOIN transaction_category_overrides o
               ON o.transaction_id = v.transaction_id
+            LEFT JOIN vendor_category_overrides vco
+              ON vco.household_id = v.household_id
+             AND vco.vendor_key = {vendor_key_sql("v")}
             WHERE v.household_id = ? AND v.source_system = ?
             ORDER BY v.transaction_date DESC, v.loaded_at DESC, v.transaction_id
             """,
@@ -511,12 +514,25 @@ def build_up_snapshot(
         )
         columns = [description[0] for description in cursor.description]
         rows = cursor.fetchall()
+        vendor_rows = connection.execute(
+            """
+            SELECT vendor_key, category_id
+            FROM vendor_category_overrides
+            WHERE household_id = ?
+            ORDER BY vendor_key
+            """,
+            [settings.household_id],
+        ).fetchall()
     transactions = [
         {
             column: _snapshot_value(value)
             for column, value in zip(columns, row)
         }
         for row in rows
+    ]
+    vendor_overrides = [
+        {"vendor_key": str(vendor_key), "category_id": str(category_id)}
+        for vendor_key, category_id in vendor_rows
     ]
     timestamp = updated_at or _utc_now()
     return {
@@ -525,6 +541,7 @@ def build_up_snapshot(
         "source_system": UP_SOURCE_SYSTEM,
         "updated_at": _iso_utc(timestamp),
         "transactions": transactions,
+        "vendor_category_overrides": vendor_overrides,
     }
 
 
@@ -547,11 +564,26 @@ def _snapshot_content_hash(payload: dict[str, Any]) -> str:
             str(item.get("transaction_date") or ""),
         ),
     )
+    raw_vendor_overrides = payload.get("vendor_category_overrides")
+    canonical_vendor_overrides = sorted(
+        (
+            {
+                "vendor_key": str(item.get("vendor_key") or ""),
+                "category_id": str(item.get("category_id") or ""),
+            }
+            for item in raw_vendor_overrides
+            if isinstance(item, dict)
+        )
+        if isinstance(raw_vendor_overrides, list)
+        else [],
+        key=lambda item: (item["vendor_key"], item["category_id"]),
+    )
     canonical = {
         "schema_version": payload.get("schema_version"),
         "household_id": payload.get("household_id"),
         "source_system": payload.get("source_system"),
         "transactions": canonical_transactions,
+        "vendor_category_overrides": canonical_vendor_overrides,
     }
     serialized = json.dumps(
         canonical, sort_keys=True, separators=(",", ":"), default=str
@@ -700,6 +732,35 @@ def transaction_from_snapshot_record(record: Any) -> ParsedTransaction:
     )
 
 
+def _vendor_overrides_from_snapshot(snapshot: dict[str, Any]) -> dict[str, str]:
+    raw_overrides = snapshot.get("vendor_category_overrides")
+    if raw_overrides is None:
+        return {}
+    if not isinstance(raw_overrides, list):
+        raise UpBankError(
+            "Google Drive Up snapshot contains an invalid vendor_category_overrides list."
+        )
+    overrides: dict[str, str] = {}
+    for item in raw_overrides:
+        if not isinstance(item, dict):
+            raise UpBankError(
+                "Google Drive Up snapshot contains an invalid vendor_category_override."
+            )
+        raw_vendor_key = item.get("vendor_key")
+        if not isinstance(raw_vendor_key, str) or not raw_vendor_key.strip():
+            raise UpBankError(
+                "Google Drive Up snapshot contains an invalid vendor_category_override."
+            )
+        try:
+            category_id = normalize_category_id(item.get("category_id"))
+        except ValueError as exc:
+            raise UpBankError(
+                "Google Drive Up snapshot contains an invalid vendor_category_override."
+            ) from exc
+        overrides[raw_vendor_key.strip().lower()] = category_id
+    return overrides
+
+
 def sync_up_from_drive(
     settings: LocalSettings,
     *,
@@ -739,6 +800,7 @@ def sync_up_from_drive(
         }
     transactions: list[ParsedTransaction] = []
     overrides_by_record_id: dict[str, str] = {}
+    vendor_overrides = _vendor_overrides_from_snapshot(snapshot)
     for record in snapshot.get("transactions") or []:
         try:
             transaction = transaction_from_snapshot_record(record)
@@ -753,6 +815,7 @@ def sync_up_from_drive(
     settings.ensure_directories()
     database = LocalDatabase(settings)
     database.bootstrap()
+    vendor_changes = database.sync_vendor_category_overrides(vendor_overrides.items())
     counts = database.sync_api_transactions(
         source_system=UP_SOURCE_SYSTEM,
         parser_name=UP_PARSER_NAME,
@@ -782,6 +845,7 @@ def sync_up_from_drive(
         "sha256": content_hash,
         "recategorized": recategorized,
         "category_overrides": override_changes,
+        "vendor_category_overrides": vendor_changes,
         **counts,
     }
 

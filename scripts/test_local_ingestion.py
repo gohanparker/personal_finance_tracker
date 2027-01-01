@@ -190,6 +190,86 @@ class LocalIngestionTests(unittest.TestCase):
             ).fetchone()[0]
             self.assertTrue(source_uri.endswith("/copy.csv"))
 
+    def test_cross_device_duplicate_takes_ownership_when_original_is_deleted(self):
+        root = Path(self.temp_dir.name)
+        shared_database = root / "shared.duckdb"
+        settings_a = LocalSettings(data_dir=root / "device-a")
+        settings_b = LocalSettings(data_dir=root / "device-b")
+        file_a = settings_a.accounts_dir / "everyday" / "statement.csv"
+        file_b = settings_b.accounts_dir / "everyday" / "copy.csv"
+        for path in (file_a, file_b):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(VALID_CSV, encoding="utf-8")
+
+        with patch.dict(os.environ, {DATABASE_PATH_ENV: str(shared_database)}):
+            pipeline_a = LocalIngestionPipeline(settings_a)
+            self.assertEqual(1, pipeline_a.run_once()["processed"])
+            pipeline_b = LocalIngestionPipeline(settings_b)
+            self.assertEqual(1, pipeline_b.run_once()["duplicate"])
+            self.assertNotEqual(settings_a.device_id, settings_b.device_id)
+
+            file_a.unlink()
+            self.assertEqual(1, pipeline_a.run_once()["removed"])
+
+            with duckdb.connect(str(shared_database), read_only=True) as connection:
+                owners = connection.execute(
+                    "SELECT device_id, source_path, status FROM inbox_file_sources"
+                ).fetchall()
+                uris = connection.execute(
+                    "SELECT DISTINCT source_file_uri FROM transactions"
+                ).fetchall()
+                self.assertEqual(2, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
+            self.assertEqual(
+                [(settings_b.device_id, str(file_b.resolve()), "processed")],
+                owners,
+            )
+            self.assertEqual([(file_b.resolve().as_uri(),)], uris)
+
+            file_b.unlink()
+            self.assertEqual(1, pipeline_b.run_once()["removed"])
+            with duckdb.connect(str(shared_database), read_only=True) as connection:
+                self.assertEqual(
+                    0, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+                )
+                self.assertEqual(
+                    0,
+                    connection.execute("SELECT COUNT(*) FROM inbox_file_sources").fetchone()[0],
+                )
+
+    def test_offline_startup_does_not_create_empty_database_before_remote_returns(self):
+        root = Path(self.temp_dir.name)
+        remote_dir = root / "not-mounted-yet"
+        remote_database = remote_dir / "finance.duckdb"
+        offline_dir = root / "offline-device"
+        offline_dir.mkdir()
+        (offline_dir / "database-sync.json").write_text(
+            json.dumps({"remote_path": str(remote_database)}), encoding="utf-8"
+        )
+        offline_settings = LocalSettings(data_dir=offline_dir)
+
+        pipeline = LocalIngestionPipeline(offline_settings)
+        self.assertFalse(offline_settings.database_path.exists())
+        self.assertEqual(0, pipeline.run_once()["processed"])
+        self.assertFalse(offline_settings.database_path.exists())
+
+        staging_settings = LocalSettings(data_dir=root / "staging-device")
+        LocalDatabase(staging_settings).bootstrap()
+        with duckdb.connect(str(staging_settings.database_path)) as connection:
+            connection.execute("CHECKPOINT")
+        remote_dir.mkdir()
+        remote_database.write_bytes(staging_settings.database_path.read_bytes())
+
+        pipeline.run_once()
+        self.assertIn(
+            pipeline.database_sync_result.action,
+            {"remote_to_local", "local_to_remote", "in_sync"},
+        )
+        self.assertTrue(offline_settings.database_path.exists())
+        with duckdb.connect(str(offline_settings.database_path), read_only=True) as connection:
+            self.assertEqual(
+                0, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+            )
+
     def test_unsupported_file_stays_in_accounts_for_review(self):
         notes = self.account_file("notes.docx")
         notes.write_bytes(b"not supported")
@@ -612,6 +692,69 @@ class LocalIngestionTests(unittest.TestCase):
                 ).fetchall()
             )
         self.assertEqual(categories, categories_after_conflict)
+
+    def test_vendor_category_mapping_applies_to_future_transactions(self):
+        statement = self.account_file("statement.csv")
+        statement.write_text(
+            "Date,Description,Counterparty,Amount\n"
+            "01/08/2026,Card payment,Woolworths,-5.50\n",
+            encoding="utf-8",
+        )
+        self.pipeline.run_once()
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            transaction_id = connection.execute(
+                "SELECT transaction_id FROM v_transactions"
+            ).fetchone()[0]
+
+        database = LocalDatabase(self.settings)
+        self.assertEqual(1, database.set_category_overrides([(transaction_id, "dining")]))
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            self.assertEqual(
+                [("woolworths", "dining")],
+                connection.execute(
+                    "SELECT vendor_key, category_id FROM vendor_category_overrides"
+                ).fetchall(),
+            )
+
+        future_statement = self.account_file("future.csv")
+        future_statement.write_text(
+            "Date,Description,Counterparty,Category,Amount\n"
+            "02/08/2026,Online order,woolworths,groceries,-6.20\n",
+            encoding="utf-8",
+        )
+        self.write_manual_entry(
+            "future-manual.json",
+            transaction_id="33333333-3333-4333-8333-333333333333",
+            description="Weekly shop",
+            counterparty="Woolworths",
+            category_input="groceries",
+        )
+        self.pipeline.run_once()
+
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            categories = dict(
+                connection.execute(
+                    "SELECT description, category_id FROM v_transactions"
+                ).fetchall()
+            )
+        self.assertEqual(
+            {
+                "Card payment": "dining",
+                "Online order": "dining",
+                "Weekly shop": "dining",
+            },
+            categories,
+        )
+
+        future_statement.unlink()
+        self.pipeline.run_once()
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            self.assertEqual(
+                [("woolworths", "dining")],
+                connection.execute(
+                    "SELECT vendor_key, category_id FROM vendor_category_overrides"
+                ).fetchall(),
+            )
 
 
 class AccountFolderSkeletonTests(unittest.TestCase):

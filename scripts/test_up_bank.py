@@ -810,6 +810,74 @@ class UpDriveSnapshotTests(unittest.TestCase):
                 ).fetchone()[0],
             )
 
+    def test_vendor_category_mapping_round_trips_drive_for_future_transactions(self):
+        source = LocalSettings(
+            data_dir=Path(self.temp_dir.name) / "vendor-source", household_id="home"
+        )
+        target_dir = Path(self.temp_dir.name) / "vendor-target"
+        now = datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc)
+        sync_up_bank(
+            source,
+            client=FakeUpClient(
+                [up_resource("tx-1", cents=-1000, description="Woolworths")]
+            ),
+            now=now,
+        )
+        with duckdb.connect(str(source.database_path), read_only=True) as connection:
+            transaction_id = connection.execute(
+                "SELECT transaction_id FROM v_transactions"
+            ).fetchone()[0]
+        self.assertEqual(
+            1,
+            LocalDatabase(source).set_category_overrides([(transaction_id, "dining")]),
+        )
+
+        snapshot = up_bank.build_up_snapshot(
+            source, updated_at=now + timedelta(minutes=1)
+        )
+        self.assertEqual(
+            [{"vendor_key": "woolworths", "category_id": "dining"}],
+            snapshot["vendor_category_overrides"],
+        )
+        self.configure_drive(target_dir)
+        target = LocalSettings(data_dir=target_dir, household_id="home")
+        with mock.patch.object(
+            up_bank.google_drive, "download_up_snapshot", return_value=snapshot
+        ):
+            pulled = up_bank.sync_up_from_drive(
+                target, now=now + timedelta(minutes=2)
+            )
+
+        self.assertTrue(pulled["synced"])
+        self.assertEqual(1, pulled["vendor_category_overrides"])
+        with duckdb.connect(str(target.database_path), read_only=True) as connection:
+            self.assertEqual(
+                [("woolworths", "dining")],
+                connection.execute(
+                    "SELECT vendor_key, category_id FROM vendor_category_overrides"
+                ).fetchall(),
+            )
+
+        (target_dir / "google-drive.json").unlink()
+        sync_up_bank(
+            target,
+            client=FakeUpClient(
+                [
+                    up_resource("tx-1", cents=-1000, description="Woolworths"),
+                    up_resource("tx-2", cents=-800, description="Woolworths"),
+                ]
+            ),
+            now=now + timedelta(minutes=3),
+        )
+        with duckdb.connect(str(target.database_path), read_only=True) as connection:
+            self.assertEqual(
+                [("tx-1", "dining"), ("tx-2", "dining")],
+                connection.execute(
+                    "SELECT source_record_id, category_id FROM v_transactions "
+                    "ORDER BY source_record_id"
+                ).fetchall(),
+            )
+
     def test_sync_up_from_drive_rejects_invalid_category_override(self):
         snapshot = {
             "schema_version": 1,

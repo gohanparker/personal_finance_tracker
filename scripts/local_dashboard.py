@@ -27,6 +27,7 @@ from scripts.local_ingestion import (
     account_folders_path,
     add_account_folder,
     load_account_folders,
+    vendor_key_sql,
 )
 from scripts.transaction_categories import (
     DEFAULT_CATEGORY_RULES,
@@ -53,6 +54,7 @@ except (DatabaseSyncError, DatabaseBusyError, OSError, ValueError) as exc:
 if database_sync_result.action == "remote_to_local":
     st.cache_data.clear()
 AUTH_SESSION_KEY = "finance_authenticated_fingerprint"
+AUTH_USERNAME_KEY = "finance_authenticated_username"
 DATE_RANGE_KEY = "finance_date_range"
 DATE_BOUNDS_KEY = "finance_date_bounds"
 AUTH_ERROR_KEY = "finance_auth_error"
@@ -156,14 +158,21 @@ if post_startup_sync_result.action != "in_sync":
     database_sync_result = post_startup_sync_result
 
 
-def _signed_in_account(store: AccountStore) -> Account | None:
-    current = store.load()
-    if current is None:
-        st.session_state.pop(AUTH_SESSION_KEY, None)
-        return None
-    if st.session_state.get(AUTH_SESSION_KEY) == current.fingerprint:
-        return current
+def _clear_signed_in_account() -> None:
     st.session_state.pop(AUTH_SESSION_KEY, None)
+    st.session_state.pop(AUTH_USERNAME_KEY, None)
+
+
+def _signed_in_account(store: AccountStore) -> Account | None:
+    username = st.session_state.get(AUTH_USERNAME_KEY)
+    fingerprint = st.session_state.get(AUTH_SESSION_KEY)
+    if not isinstance(username, str) or not username or not isinstance(fingerprint, str):
+        _clear_signed_in_account()
+        return None
+    current = store.load(username)
+    if current is not None and fingerprint == current.fingerprint:
+        return current
+    _clear_signed_in_account()
     return None
 
 
@@ -181,6 +190,7 @@ def _clear_auth_form_state() -> None:
 
 def _remember_signed_in(account: Account) -> None:
     st.session_state[AUTH_SESSION_KEY] = account.fingerprint
+    st.session_state[AUTH_USERNAME_KEY] = account.username
     _clear_auth_form_state()
 
 
@@ -232,7 +242,7 @@ def _on_change_password() -> None:
 
 
 def _on_log_out() -> None:
-    st.session_state.pop(AUTH_SESSION_KEY, None)
+    _clear_signed_in_account()
     _clear_auth_form_state()
 
 
@@ -349,7 +359,7 @@ def _render_auth_gate(store: AccountStore) -> Account | None:
     else:
         st.subheader("Log in")
         st.write(
-            f"Welcome back, **{current.username}**. Enter your username and password to open the dashboard."
+            "Welcome back. Enter your username and password to open the dashboard."
         )
         with st.form("login"):
             st.text_input("Username", max_chars=32, key=LOGIN_USERNAME_KEY)
@@ -419,8 +429,34 @@ def _transactions_from_up_snapshot(
         )
     local_up_ids = local_up_ids or {}
     local_up_overrides = local_up_overrides or {}
+    snapshot_vendor_overrides: dict[str, str] = {}
+    raw_vendor_overrides = snapshot.get("vendor_category_overrides")
+    if isinstance(raw_vendor_overrides, list):
+        for item in raw_vendor_overrides:
+            if not isinstance(item, dict):
+                continue
+            vendor_key = item.get("vendor_key")
+            category_id = item.get("category_id")
+            if (
+                isinstance(vendor_key, str)
+                and vendor_key.strip()
+                and isinstance(category_id, str)
+                and category_id.strip()
+            ):
+                snapshot_vendor_overrides[vendor_key.strip().lower()] = (
+                    category_id.strip().lower()
+                )
     if "source_record_id" not in frame.columns:
         frame["source_record_id"] = None
+
+    def row_vendor_key(row: pd.Series) -> str | None:
+        for column in ("counterparty", "description"):
+            value = row.get(column)
+            if value is not None and pd.notna(value):
+                text = str(value).strip().lower()
+                if text:
+                    return text
+        return None
 
     def effective_category(row: pd.Series):
         record_id = row.get("source_record_id")
@@ -430,6 +466,9 @@ def _transactions_from_up_snapshot(
         remote_override = row.get("category_override")
         if isinstance(remote_override, str) and remote_override.strip():
             return remote_override.strip().lower()
+        vendor_key = row_vendor_key(row)
+        if vendor_key is not None and vendor_key in snapshot_vendor_overrides:
+            return snapshot_vendor_overrides[vendor_key]
         return row.get("category_id")
 
     frame["category_id"] = frame.apply(effective_category, axis=1)
@@ -550,11 +589,15 @@ def load_dashboard_data(database_path: str, data_dir: str):
             ).fetchdf()
             try:
                 up_rows = connection.execute(
-                    """
-                    SELECT t.source_record_id, t.transaction_id, o.category_id
+                    f"""
+                    SELECT t.source_record_id, t.transaction_id,
+                           COALESCE(o.category_id, vco.category_id)
                     FROM transactions t
                     LEFT JOIN transaction_category_overrides o
                       ON o.transaction_id = t.transaction_id
+                    LEFT JOIN vendor_category_overrides vco
+                      ON vco.household_id = t.household_id
+                     AND vco.vendor_key = {vendor_key_sql("t")}
                     WHERE t.source_system = ? AND t.source_record_id IS NOT NULL
                     """,
                     [UP_SOURCE_SYSTEM],
@@ -889,9 +932,9 @@ with overview_tab:
                     on_click=_clear_category_drilldown,
                 )
                 st.caption(
-                    "Changing a category updates every transaction with the same vendor. "
-                    "Vendor matching uses the counterparty, or the exact description "
-                    "when no counterparty is listed."
+                    "Changing a category updates every current and future transaction "
+                    "with the same vendor. Vendor matching uses the counterparty, or the "
+                    "exact description when no counterparty is listed."
                 )
                 editor_columns = [
                     "transaction_date",

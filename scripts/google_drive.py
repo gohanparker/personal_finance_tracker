@@ -286,6 +286,14 @@ def _validate_snapshot(payload: Any) -> dict[str, Any]:
         isinstance(item, dict) for item in transactions
     ):
         raise GoogleDriveError("Google Drive Up data file has an invalid transactions list.")
+    vendor_overrides = payload.get("vendor_category_overrides")
+    if vendor_overrides is not None and (
+        not isinstance(vendor_overrides, list)
+        or not all(isinstance(item, dict) for item in vendor_overrides)
+    ):
+        raise GoogleDriveError(
+            "Google Drive Up data file has an invalid vendor_category_overrides list."
+        )
     return payload
 
 

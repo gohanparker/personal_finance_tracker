@@ -25,7 +25,7 @@ import duckdb
 from flask import Flask, Response, g, jsonify, request
 
 from scripts.database_lock import DatabaseBusyError, open_database
-from scripts.local_accounts import AccountError, AccountStore
+from scripts.local_accounts import Account, AccountError, AccountStore
 from scripts.database_sync import DatabaseSyncError, sync_database_copies
 from scripts.local_ingestion import (
     ACCOUNTS_DIR_NAME,
@@ -108,10 +108,7 @@ class AuthManager:
         with self._lock:
             self._failures.pop(client, None)
 
-    def issue_token(self) -> tuple[str, datetime]:
-        account = self.account_store.load()
-        if account is None:
-            raise ValueError("No account is configured")
+    def issue_token(self, account: Account) -> tuple[str, datetime]:
         token = secrets.token_urlsafe(32)
         expires_at = _utc_now() + timedelta(seconds=self.token_ttl_seconds)
         self.account_store.save_session(_hash_token(token), account, expires_at.timestamp())
@@ -120,7 +117,7 @@ class AuthManager:
     def validate_token(self, token: str) -> bool:
         try:
             return self.account_store.session_is_valid(_hash_token(token), time.time())
-        except (OSError, duckdb.Error):
+        except (OSError, duckdb.Error, DatabaseBusyError):
             return False
 
     def revoke_token(self, token: str) -> None:
@@ -638,7 +635,7 @@ def create_app(
         }
 
     def issue_shared_session(account: Any, status_code: int = 200) -> Any:
-        token, expires_at = auth.issue_token()
+        token, expires_at = auth.issue_token(account)
         try:
             # Replicate the hashed session before returning its bearer token so
             # another responding desktop can validate it immediately.

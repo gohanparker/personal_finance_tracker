@@ -47,6 +47,14 @@ ACCOUNT_FOLDER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]*$")
 ACCOUNT_SLUG_MAX = 40
 
 
+def vendor_key_sql(alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return (
+        f"COALESCE(NULLIF(LOWER(TRIM({prefix}counterparty)), ''), "
+        f"NULLIF(LOWER(TRIM({prefix}description)), ''))"
+    )
+
+
 def slugify(value: str, max_length: int = ACCOUNT_SLUG_MAX) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
     return slug[:max_length].strip("_")
@@ -298,7 +306,7 @@ class LocalDatabase:
     def bootstrap(self) -> None:
         with self._connect() as connection:
             connection.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS transactions (
                   transaction_id VARCHAR PRIMARY KEY,
                   household_id VARCHAR NOT NULL,
@@ -381,6 +389,14 @@ class LocalDatabase:
                   updated_at TIMESTAMPTZ NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS vendor_category_overrides (
+                  household_id VARCHAR NOT NULL,
+                  vendor_key VARCHAR NOT NULL,
+                  category_id VARCHAR NOT NULL,
+                  updated_at TIMESTAMPTZ NOT NULL,
+                  PRIMARY KEY (household_id, vendor_key)
+                );
+
                 CREATE OR REPLACE VIEW v_transactions AS
                 SELECT
                   transactions.*,
@@ -392,13 +408,17 @@ class LocalDatabase:
                   DATE_TRUNC('month', transactions.transaction_date)::DATE AS transaction_month,
                   COALESCE(
                     transaction_category_overrides.category_id,
+                    vendor_category_overrides.category_id,
                     NULLIF(transactions.category_input, ''),
                     transaction_category_assignments.category_id,
                     'uncategorized'
                   ) AS category_id
                 FROM transactions
                 LEFT JOIN transaction_category_assignments USING (transaction_id)
-                LEFT JOIN transaction_category_overrides USING (transaction_id);
+                LEFT JOIN transaction_category_overrides USING (transaction_id)
+                LEFT JOIN vendor_category_overrides
+                  ON vendor_category_overrides.household_id = transactions.household_id
+                 AND vendor_category_overrides.vendor_key = {vendor_key_sql("transactions")};
 
                 CREATE OR REPLACE VIEW mart_monthly_cashflow AS
                 SELECT
@@ -453,6 +473,36 @@ class LocalDatabase:
                 )
                 """,
                 [self.settings.device_id],
+            )
+            # Preserve vendor rules created before vendor_category_overrides
+            # existed, using the latest per-transaction override for each vendor.
+            connection.execute(
+                f"""
+                INSERT INTO vendor_category_overrides (
+                  household_id, vendor_key, category_id, updated_at
+                )
+                SELECT household_id, vendor_key, category_id, updated_at
+                FROM (
+                  SELECT
+                    t.household_id,
+                    {vendor_key_sql("t")} AS vendor_key,
+                    o.category_id,
+                    o.updated_at,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY t.household_id, {vendor_key_sql("t")}
+                      ORDER BY o.updated_at DESC, t.transaction_id DESC
+                    ) AS row_number
+                  FROM transaction_category_overrides o
+                  JOIN transactions t ON t.transaction_id = o.transaction_id
+                ) latest
+                WHERE row_number = 1
+                  AND vendor_key IS NOT NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM vendor_category_overrides existing
+                    WHERE existing.household_id = latest.household_id
+                      AND existing.vendor_key = latest.vendor_key
+                  )
+                """
             )
 
     def file_is_unchanged(self, source_file: Path, file_sha256: str) -> bool:
@@ -576,10 +626,7 @@ class LocalDatabase:
             try:
                 transaction_ids = list(normalized)
                 placeholders = ", ".join("?" for _ in transaction_ids)
-                vendor_expression = (
-                    "COALESCE(NULLIF(LOWER(TRIM(counterparty)), ''), "
-                    "NULLIF(LOWER(TRIM(description)), ''))"
-                )
+                vendor_expression = vendor_key_sql()
                 rows = connection.execute(
                     f"""
                     SELECT transaction_id, {vendor_expression} AS vendor_key
@@ -629,6 +676,14 @@ class LocalDatabase:
                         expanded[str(transaction_id)] = vendor_categories[
                             str(vendor_key)
                         ]
+                    for vendor_key, category_id in vendor_categories.items():
+                        connection.execute(
+                            """
+                            INSERT OR REPLACE INTO vendor_category_overrides
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            [self.settings.household_id, vendor_key, category_id, now],
+                        )
 
                 for transaction_id, category_id in expanded.items():
                     connection.execute(
@@ -695,6 +750,48 @@ class LocalDatabase:
                             [transaction_id, desired, now],
                         )
                         changed += 1
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return changed
+
+    def sync_vendor_category_overrides(
+        self, overrides: Iterable[tuple[str, str]]
+    ) -> int:
+        validated: dict[str, str] = {}
+        for vendor_key, category_id in overrides:
+            if not isinstance(vendor_key, str) or not vendor_key.strip():
+                raise ValueError("vendor_key is required")
+            validated[vendor_key.strip().lower()] = normalize_category_id(category_id)
+        if not validated:
+            return 0
+
+        self.bootstrap()
+        now = datetime.now(timezone.utc)
+        changed = 0
+        with self._connect() as connection:
+            connection.begin()
+            try:
+                for vendor_key, category_id in validated.items():
+                    row = connection.execute(
+                        """
+                        SELECT category_id
+                        FROM vendor_category_overrides
+                        WHERE household_id = ? AND vendor_key = ?
+                        """,
+                        [self.settings.household_id, vendor_key],
+                    ).fetchone()
+                    if row is not None and row[0] == category_id:
+                        continue
+                    connection.execute(
+                        """
+                        INSERT OR REPLACE INTO vendor_category_overrides
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        [self.settings.household_id, vendor_key, category_id, now],
+                    )
+                    changed += 1
                 connection.commit()
             except Exception:
                 connection.rollback()
@@ -1073,11 +1170,11 @@ class LocalDatabase:
         if status == "processed":
             replacement = connection.execute(
                 """
-                SELECT source_path
+                SELECT source_path, device_id
                 FROM inbox_file_sources
                 WHERE household_id = ? AND file_sha256 = ? AND status IN ('processed', 'duplicate')
                   AND NOT (device_id = ? AND source_path = ?)
-                ORDER BY source_path
+                ORDER BY source_path, device_id
                 LIMIT 1
                 """,
                 [
@@ -1089,7 +1186,7 @@ class LocalDatabase:
             ).fetchone()
             old_uri = Path(source_path).resolve().as_uri()
             if replacement:
-                replacement_path = replacement[0]
+                replacement_path, replacement_device_id = replacement
                 replacement_uri = Path(replacement_path).resolve().as_uri()
                 connection.execute(
                     "UPDATE transactions SET source_file_uri = ? WHERE source_file_uri = ?",
@@ -1101,7 +1198,12 @@ class LocalDatabase:
                     SET status = 'processed', synced_at = ?
                     WHERE household_id = ? AND device_id = ? AND source_path = ?
                     """,
-                    [datetime.now(timezone.utc), self.settings.household_id, self.settings.device_id, replacement_path],
+                    [
+                        datetime.now(timezone.utc),
+                        self.settings.household_id,
+                        replacement_device_id,
+                        replacement_path,
+                    ],
                 )
             else:
                 connection.execute(
@@ -1230,7 +1332,16 @@ class LocalIngestionPipeline:
 
         self.database_sync_result = sync_database_copies(settings)
         self.database = LocalDatabase(settings)
-        self.database.bootstrap()
+        self._database_ready = False
+        if self._can_open_local_database():
+            self.database.bootstrap()
+            self._database_ready = True
+
+    def _can_open_local_database(self) -> bool:
+        return not (
+            self.database_sync_result.action == "remote_unavailable"
+            and not self.settings.database_path.is_file()
+        )
 
     def _restore_legacy_files(self) -> None:
         for legacy_dir in (self.settings.processed_dir, self.settings.review_dir):
@@ -1257,6 +1368,18 @@ class LocalIngestionPipeline:
             "sheets_exported": 0,
             "sheets_export_errors": 0,
         }
+        if not self._can_open_local_database():
+            logger.warning(
+                "Waiting for the shared database before processing local files; "
+                "no empty local database was created."
+            )
+            return summary
+        if not self._database_ready or self.database_sync_result.action in {
+            "remote_to_local",
+            "merged",
+        }:
+            self.database.bootstrap()
+            self._database_ready = True
         files = sorted(
             (path for path in self.settings.accounts_dir.rglob("*") if path.is_file()),
             key=lambda path: path.stat().st_mtime,

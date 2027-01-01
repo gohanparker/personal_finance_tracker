@@ -181,6 +181,31 @@ class DatabaseSyncTests(unittest.TestCase):
         self.assertEqual("remote_unavailable", result.action)
         self.assertEqual([1], self._values(unavailable))
 
+    def test_offline_account_checks_do_not_create_empty_database_before_remote_returns(self) -> None:
+        mount_dir = self.data_dir.parent / "not-mounted-yet"
+        remote_path = mount_dir / "finance.duckdb"
+        (self.data_dir / "database-sync.json").write_text(
+            json.dumps({"remote_path": str(remote_path)}), encoding="utf-8"
+        )
+        staging_path = self.data_dir.parent / "staging.duckdb"
+        self._create_database(staging_path, (1,))
+
+        result = sync_database_copies(self.settings)
+        self.assertEqual("remote_unavailable", result.action)
+
+        store = AccountStore(self.data_dir, iterations=1_000)
+        self.assertIsNone(store.load())
+        self.assertFalse(store.is_configured())
+        self.assertFalse(store.session_is_valid("a" * 64, 1))
+        self.assertFalse(self.settings.database_path.exists())
+
+        mount_dir.mkdir()
+        remote_path.write_bytes(staging_path.read_bytes())
+        result = sync_database_copies(self.settings)
+
+        self.assertEqual("remote_to_local", result.action)
+        self.assertEqual([1], self._values(self.settings.database_path))
+
 
 if __name__ == "__main__":
     unittest.main()

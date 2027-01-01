@@ -14,7 +14,7 @@ from typing import Any
 
 import duckdb
 
-from scripts.database_lock import open_database
+from scripts.database_lock import DatabaseBusyError, open_database
 
 
 logger = logging.getLogger("finance-local-accounts")
@@ -231,7 +231,21 @@ class AccountStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         return open_database(self.path)
 
+    def _has_valid_legacy_account_file(self) -> bool:
+        try:
+            payload = json.loads(self.legacy_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return _legacy_account_from_payload(payload) is not None
+
     def load(self, raw_username: Any | None = None) -> Account | None:
+        if raw_username is not None and not isinstance(raw_username, str):
+            return None
+        if not self.path.is_file() and not self._has_valid_legacy_account_file():
+            # Read-only callers (dashboard auth gate, API ping, login checks)
+            # must not create an empty local database while the shared copy is
+            # offline. An actual migration below is the only read that writes.
+            return None
         try:
             with self._connect() as connection:
                 self._ensure_schema(connection)
@@ -244,8 +258,6 @@ class AccountStore:
                         FROM app_users ORDER BY created_at, user_id LIMIT 1
                         """
                     ).fetchone()
-                elif not isinstance(raw_username, str):
-                    return None
                 else:
                     row = connection.execute(
                         """
@@ -255,7 +267,7 @@ class AccountStore:
                         """,
                         [raw_username.strip().lower()],
                     ).fetchone()
-        except (OSError, duckdb.Error) as exc:
+        except (OSError, duckdb.Error, DatabaseBusyError) as exc:
             logger.warning("Could not read account database %s (%s)", self.path, exc)
             return None
         return _account_from_row(row) if row else None
@@ -366,26 +378,32 @@ class AccountStore:
             )
 
     def session_is_valid(self, token_hash: str, now: float) -> bool:
-        with self._connect() as connection:
-            self._ensure_schema(connection)
-            row = connection.execute(
-                """
-                SELECT s.expires_at, s.account_fingerprint, u.user_id, u.username,
-                       u.password_salt, u.password_hash, u.password_iterations, u.created_at,
-                       u.updated_at, u.household_id
-                FROM app_sessions s JOIN app_users u ON u.user_id = s.user_id
-                WHERE s.token_sha256 = ? LIMIT 1
-                """,
-                [token_hash],
-            ).fetchone()
-            if row is None:
-                return False
-            expires_at, fingerprint, user_id, username, salt, password_hash, iterations, created, updated, household = row
-            if float(expires_at) <= now:
-                connection.execute("DELETE FROM app_sessions WHERE token_sha256 = ?", [token_hash])
-                return False
-            account = Account(str(user_id), str(username), str(salt), str(password_hash), int(iterations), str(created), str(updated), str(household))
-            return account.fingerprint == fingerprint
+        if not self.path.is_file():
+            return False
+        try:
+            with self._connect() as connection:
+                self._ensure_schema(connection)
+                row = connection.execute(
+                    """
+                    SELECT s.expires_at, s.account_fingerprint, u.user_id, u.username,
+                           u.password_salt, u.password_hash, u.password_iterations, u.created_at,
+                           u.updated_at, u.household_id
+                    FROM app_sessions s JOIN app_users u ON u.user_id = s.user_id
+                    WHERE s.token_sha256 = ? LIMIT 1
+                    """,
+                    [token_hash],
+                ).fetchone()
+                if row is None:
+                    return False
+                expires_at, fingerprint, user_id, username, salt, password_hash, iterations, created, updated, household = row
+                if float(expires_at) <= now:
+                    connection.execute("DELETE FROM app_sessions WHERE token_sha256 = ?", [token_hash])
+                    return False
+                account = Account(str(user_id), str(username), str(salt), str(password_hash), int(iterations), str(created), str(updated), str(household))
+                return account.fingerprint == fingerprint
+        except (OSError, duckdb.Error, DatabaseBusyError) as exc:
+            logger.warning("Could not validate account session in %s (%s)", self.path, exc)
+            return False
 
     def revoke_session(self, token_hash: str) -> None:
         with self._connect() as connection:

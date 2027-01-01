@@ -106,9 +106,22 @@ class LocalAccountsTests(unittest.TestCase):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         (self.data_dir / "account.json").write_text("{broken", encoding="utf-8")
         self.assertFalse(self.store.is_configured())
+        self.assertFalse(self.store.path.exists())
         account = self.store.create("alex", PASSWORD)
         self.assertEqual("alex", account.username)
         self.assertTrue(self.store.authenticate("alex", PASSWORD))
+
+    def test_read_only_account_checks_do_not_create_missing_database(self):
+        self.assertFalse(self.store.path.exists())
+
+        self.assertIsNone(self.store.load())
+        self.assertIsNone(self.store.load("alex"))
+        self.assertFalse(self.store.is_configured())
+        self.assertEqual("", self.store.fingerprint())
+        self.assertFalse(self.store.authenticate("alex", PASSWORD))
+        self.assertFalse(self.store.session_is_valid("a" * 64, 1))
+
+        self.assertFalse(self.store.path.exists())
 
     def test_store_rejects_invalid_iteration_count(self):
         with self.assertRaises(ValueError):

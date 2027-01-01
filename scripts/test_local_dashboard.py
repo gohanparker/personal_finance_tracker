@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -31,10 +32,42 @@ DASHBOARD = Path(__file__).resolve().parent / "local_dashboard.py"
 DATE_RANGE_KEY = "finance_date_range"
 AUTH_INPUT_LABELS = {"Username", "Password", "Confirm password"}
 TEST_PASSWORD = "a secure long password"
+OTHER_PASSWORD = "another secure long password"
 
 
 def auth_inputs(app: AppTest) -> list:
     return [widget for widget in app.text_input if widget.label in AUTH_INPUT_LABELS]
+
+
+def add_shared_account(
+    database_path: Path,
+    username: str,
+    password: str,
+    *,
+    iterations: int = 1_000,
+) -> str:
+    username = username.strip().lower()
+    salt = hashlib.sha256(f"salt:{username}".encode("utf-8")).digest()[:16]
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations
+    ).hex()
+    user_id = f"user-{username}"
+    with duckdb.connect(str(database_path)) as connection:
+        connection.execute(
+            "INSERT INTO app_users VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                user_id,
+                username,
+                username,
+                salt.hex(),
+                digest,
+                iterations,
+                "home",
+                "2999-01-01T00:00:00+00:00",
+                "2999-01-01T00:00:00+00:00",
+            ],
+        )
+    return user_id
 
 
 class LocalDashboardAuthTests(unittest.TestCase):
@@ -133,6 +166,67 @@ class LocalDashboardAuthTests(unittest.TestCase):
             any(item.value in {"Create your account", "Log in"} for item in app.subheader)
         )
         self.assertEqual(0, len(auth_inputs(app)))
+
+    def test_second_account_stays_signed_in_and_session_tracks_that_account(self):
+        store = AccountStore(self.data_dir, iterations=1_000)
+        store.create("alex", TEST_PASSWORD)
+        add_shared_account(store.path, "zoe", OTHER_PASSWORD)
+
+        app = self.new_app()
+        self.assertEqual("Log in", app.subheader[0].value)
+        app.text_input[0].input("zoe")
+        app.text_input[1].input(OTHER_PASSWORD)
+        app.button[0].click().run()
+        self.assertEqual(0, len(app.exception))
+        self.assertEqual("Overview", app.tabs[0].label)
+        self.assertTrue(
+            any("Signed in as **zoe**" in item.value for item in app.sidebar.caption)
+        )
+
+        app.run()
+        self.assertEqual("Overview", app.tabs[0].label)
+        store.change_password("alex", TEST_PASSWORD, "a different long password")
+        app.run()
+        self.assertEqual("Overview", app.tabs[0].label)
+
+        store.change_password("zoe", OTHER_PASSWORD, "zoe replacement password")
+        app.run()
+        self.assertEqual("Log in", app.subheader[0].value)
+        self.assertEqual(0, len(app.tabs))
+
+
+class LocalDashboardOfflineStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name) / "finance"
+        self.data_dir.mkdir()
+        self._previous_env = {
+            key: os.environ.get(key)
+            for key in ("FINANCE_DATA_DIR", "UP_API_TOKEN", "UP_API_TOKEN_FILE")
+        }
+        os.environ["FINANCE_DATA_DIR"] = str(self.data_dir)
+        os.environ["UP_API_TOKEN"] = ""
+        os.environ["UP_API_TOKEN_FILE"] = ""
+        (self.data_dir / "database-sync.json").write_text(
+            json.dumps(
+                {"remote_path": str(Path(self.temp_dir.name) / "not-mounted-yet" / "finance.duckdb")}
+            ),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        for key, value in self._previous_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self.temp_dir.cleanup()
+
+    def test_offline_startup_does_not_create_empty_database(self):
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=15)
+        app.run()
+        self.assertEqual(0, len(app.exception))
+        self.assertFalse((self.data_dir / "finance.duckdb").exists())
 
 
 class DatePresetTests(unittest.TestCase):
