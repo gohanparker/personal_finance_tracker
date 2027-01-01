@@ -235,18 +235,49 @@ class DatePresetTests(unittest.TestCase):
         self.assertEqual((date(2026, 12, 21), today), preset_range("last_week", today))
         self.assertEqual((date(2026, 11, 28), today), preset_range("last_month", today))
         self.assertEqual((date(2026, 9, 29), today), preset_range("last_quarter", today))
+        self.assertEqual((date(2025, 12, 28), today), preset_range("last_year", today))
         self.assertEqual(
-            ["Last week", "Last month", "Last quarter"],
+            [
+                "Last week",
+                "Last month",
+                "Last quarter",
+                "Last year",
+                "Last calendar month",
+                "Last calendar year",
+            ],
             [label for label, _ in DATE_PRESETS.values()],
         )
-        for key in DATE_PRESETS:
+        for key in ("last_week", "last_month", "last_quarter", "last_year"):
             start, end = preset_range(key)
             self.assertEqual(date.today(), end)
             self.assertLessEqual(start, end)
 
+    def test_calendar_presets_use_previous_completed_periods(self):
+        today = date(2026, 12, 27)
+        self.assertEqual(
+            (date(2026, 11, 1), date(2026, 11, 30)),
+            preset_range("last_calendar_month", today),
+        )
+        self.assertEqual(
+            (date(2025, 1, 1), date(2025, 12, 31)),
+            preset_range("last_calendar_year", today),
+        )
+        self.assertEqual(
+            (date(2026, 12, 1), date(2026, 12, 31)),
+            preset_range("last_calendar_month", date(2027, 1, 1)),
+        )
+        self.assertEqual(
+            (date(2026, 1, 1), date(2026, 12, 31)),
+            preset_range("last_calendar_year", date(2027, 1, 1)),
+        )
+        self.assertEqual(
+            (date(2024, 2, 1), date(2024, 2, 29)),
+            preset_range("last_calendar_month", date(2024, 3, 15)),
+        )
+
     def test_unknown_preset_is_rejected(self):
         with self.assertRaises(ValueError):
-            preset_range("last_year")
+            preset_range("last_decade")
 
 
 class LocalDashboardDateFilterTests(unittest.TestCase):
@@ -265,6 +296,7 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
             (self.today - timedelta(days=45), "Groceries", "-30.00"),
             (self.today - timedelta(days=120), "Salary", "2500.00"),
         ]
+        self.rows = [*rows]
         csv_text = "Date,Description,Amount,Currency\n" + "\n".join(
             f"{when.strftime('%d/%m/%Y')},{description},{amount},AUD"
             for when, description, amount in rows
@@ -292,6 +324,17 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
     def metrics(self) -> dict[str, str]:
         return {metric.label: metric.value for metric in self.app.metric}
 
+    def category_chart_rows(self):
+        charts = [
+            chart
+            for chart in self.app.echarts_chart
+            if (chart.key or "").startswith("finance_category_chart_")
+        ]
+        self.assertEqual(1, len(charts))
+        datasets = list(charts[0].datasets.values())
+        self.assertEqual(1, len(datasets))
+        return datasets[0]
+
     def sidebar_date_input(self):
         matches = [widget for widget in self.app.sidebar.date_input if widget.key == DATE_RANGE_KEY]
         self.assertEqual(1, len(matches))
@@ -305,19 +348,25 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
 
     def test_quick_presets_update_date_range_and_metrics(self):
         bounds = (self.today - timedelta(days=120), self.today)
-        self.assertEqual(bounds, self.sidebar_date_input().value)
+        self.assertEqual(
+            (self.today - timedelta(days=6), self.today),
+            self.sidebar_date_input().value,
+        )
         metrics = self.metrics()
-        self.assertEqual("AUD 2,500.00", metrics["Income"])
-        self.assertEqual("AUD 47.50", metrics["Expenses"])
-        self.assertEqual("AUD 2,452.50", metrics["Net cash flow"])
-        self.assertEqual("4", metrics["Transactions"])
+        self.assertEqual("AUD 0.00", metrics["Income"])
+        self.assertEqual("AUD 5.50", metrics["Expenses"])
+        self.assertEqual("AUD -5.50", metrics["Net cash flow"])
+        self.assertEqual("1", metrics["Transactions"])
+        rows = self.category_chart_rows()
+        self.assertEqual(["uncategorized"], rows["category_id"].tolist())
+        self.assertEqual([5.5], rows["amount"].astype(float).tolist())
 
         expected = {
-            "last_week": (6, "AUD 5.50", "AUD -5.50", "1"),
-            "last_month": (29, "AUD 17.50", "AUD -17.50", "2"),
-            "last_quarter": (89, "AUD 47.50", "AUD -47.50", "3"),
+            "last_week": (6, "AUD 5.50", "AUD -5.50", "1", 5.5),
+            "last_month": (29, "AUD 17.50", "AUD -17.50", "2", 17.5),
+            "last_quarter": (89, "AUD 47.50", "AUD -47.50", "3", 47.5),
         }
-        for key, (days_back, expenses, net, count) in expected.items():
+        for key, (days_back, expenses, net, count, chart_total) in expected.items():
             self.click_preset(key)
             self.assertEqual(
                 (self.today - timedelta(days=days_back), self.today),
@@ -328,10 +377,28 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
             self.assertEqual(expenses, metrics["Expenses"])
             self.assertEqual(net, metrics["Net cash flow"])
             self.assertEqual(count, metrics["Transactions"])
+            rows = self.category_chart_rows()
+            self.assertEqual(chart_total, float(rows["amount"].sum()))
+
+        self.click_preset("last_year")
+        self.assertEqual(
+            (self.today - timedelta(days=364), self.today),
+            self.sidebar_date_input().value,
+        )
+        metrics = self.metrics()
+        self.assertEqual("AUD 2,500.00", metrics["Income"])
+        self.assertEqual("AUD 47.50", metrics["Expenses"])
+        self.assertEqual("4", metrics["Transactions"])
+        self.assertEqual(
+            47.5, float(self.category_chart_rows()["amount"].sum())
+        )
 
         self.click_preset("all")
         self.assertEqual(bounds, self.sidebar_date_input().value)
         self.assertEqual("4", self.metrics()["Transactions"])
+        self.assertEqual(
+            47.5, float(self.category_chart_rows()["amount"].sum())
+        )
 
     def test_custom_date_range_filters_transactions(self):
         start = self.today - timedelta(days=50)
@@ -344,6 +411,9 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
         self.assertEqual("AUD 42.00", metrics["Expenses"])
         self.assertEqual("AUD -42.00", metrics["Net cash flow"])
         self.assertEqual("2", metrics["Transactions"])
+        self.assertEqual(
+            42.0, float(self.category_chart_rows()["amount"].sum())
+        )
 
         self.click_preset("last_week")
         self.assertEqual(
@@ -358,6 +428,48 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
             self.sidebar_date_input().value,
         )
         self.assertEqual("4", self.metrics()["Transactions"])
+
+    def test_calendar_quick_ranges_update_overview(self):
+        for key in ("last_calendar_month", "last_calendar_year"):
+            with self.subTest(key):
+                self.click_preset(key)
+                start, end = preset_range(key)
+                self.assertEqual(
+                    (start, end), self.sidebar_date_input().value
+                )
+                selected_amounts = [
+                    float(amount)
+                    for when, _description, amount in self.rows
+                    if start <= when <= end
+                ]
+                income = sum(value for value in selected_amounts if value > 0)
+                expenses = -sum(value for value in selected_amounts if value < 0)
+                metrics = self.metrics()
+                self.assertEqual(f"AUD {income:,.2f}", metrics["Income"])
+                self.assertEqual(f"AUD {expenses:,.2f}", metrics["Expenses"])
+                self.assertEqual(
+                    f"AUD {income - expenses:,.2f}", metrics["Net cash flow"]
+                )
+                self.assertEqual(
+                    f"{len(selected_amounts)}", metrics["Transactions"]
+                )
+                if selected_amounts:
+                    self.assertEqual(
+                        expenses,
+                        float(self.category_chart_rows()["amount"].sum()),
+                    )
+
+    def test_empty_date_range_shows_no_matches_message(self):
+        start = self.today + timedelta(days=1)
+        end = self.today + timedelta(days=2)
+        self.sidebar_date_input().set_value((start, end)).run()
+        self.assertEqual(0, len(self.app.exception))
+        self.assertEqual("0", self.metrics()["Transactions"])
+        messages = [item.value for item in self.app.info]
+        self.assertTrue(
+            any("No transactions match the selected filters." in value for value in messages)
+        )
+        self.assertFalse(any("Drop a bank CSV" in value for value in messages))
 
 
 class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
@@ -392,6 +504,14 @@ class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
         self.app.text_input[0].input("alex")
         self.app.text_input[1].input(TEST_PASSWORD)
         self.app.button[0].click().run()
+        self.assertEqual(0, len(self.app.exception))
+        all_dates = [
+            button
+            for button in self.app.sidebar.button
+            if button.key == "date_preset_all"
+        ]
+        self.assertEqual(1, len(all_dates))
+        all_dates[0].click().run()
         self.assertEqual(0, len(self.app.exception))
 
     def tearDown(self):
@@ -542,6 +662,57 @@ class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
                 "SELECT category_id FROM v_transactions WHERE description = 'Woolworths'"
             ).fetchone()[0]
         self.assertEqual("dining", category)
+
+    def test_reassign_category_can_create_new_category_on_the_fly(self):
+        self.select_chart_index(0)
+        editor = self.drilldown_editor()
+        self.app.session_state[editor.key] = {
+            "edited_rows": {0: {"category_id": "Pet Care"}},
+            "added_rows": [],
+            "deleted_rows": [],
+        }
+        self.app.run()
+        self.assertEqual(0, len(self.app.exception))
+        self.assertTrue(
+            any("Updated the category" in item.value for item in self.app.success)
+        )
+
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            categories = dict(
+                connection.execute(
+                    "SELECT description, category_id FROM v_transactions"
+                ).fetchall()
+            )
+            vendor_categories = connection.execute(
+                "SELECT vendor_key, category_id FROM vendor_category_overrides"
+            ).fetchall()
+        self.assertEqual("pet_care", categories["Woolworths"])
+        self.assertEqual("groceries", categories["Coles"])
+        self.assertEqual([("woolworths", "pet_care")], vendor_categories)
+        rows = self.chart_rows()
+        self.assertEqual(
+            ["pet_care", "groceries", "dining", "housing"],
+            rows["category_id"].tolist(),
+        )
+
+    def test_invalid_new_category_shows_error_without_changing_transactions(self):
+        self.select_chart_index(0)
+        editor = self.drilldown_editor()
+        self.app.session_state[editor.key] = {
+            "edited_rows": {0: {"category_id": "!!!"}},
+            "added_rows": [],
+            "deleted_rows": [],
+        }
+        self.app.run()
+        self.assertEqual(0, len(self.app.exception))
+        self.assertTrue(
+            any("Could not update category" in item.value for item in self.app.error)
+        )
+        with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
+            category = connection.execute(
+                "SELECT category_id FROM v_transactions WHERE description = 'Woolworths'"
+            ).fetchone()[0]
+        self.assertEqual("groceries", category)
 
     def test_clear_selection_button_resets_drilldown(self):
         self.select_chart_index(0)

@@ -222,6 +222,16 @@ def normalize_category_id(value: Any) -> str:
     return category
 
 
+def slugify_category_id(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("category must be text")
+    category = re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+    category = category[:CATEGORY_ID_MAX_LENGTH].strip("_")
+    if not category:
+        raise ValueError("category needs at least one letter or number")
+    return normalize_category_id(category)
+
+
 def ensure_category_rules_file(path: Path) -> None:
     if path.exists():
         return

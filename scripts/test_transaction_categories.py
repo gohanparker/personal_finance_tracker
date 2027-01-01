@@ -10,6 +10,7 @@ from scripts.transaction_categories import (
     CategoryRule,
     ensure_category_rules_file,
     load_category_matcher,
+    slugify_category_id,
 )
 
 
@@ -77,6 +78,13 @@ class CategoryMatcherTests(unittest.TestCase):
             matcher = load_category_matcher(rules_path)
 
             self.assertEqual("dining", matcher.match("LOCAL CAFE", None, "expense").category_id)
+
+    def test_slugifies_new_category_names_and_rejects_symbols(self):
+        self.assertEqual("pet_care", slugify_category_id("  Pet Care  "))
+        self.assertEqual("health_fitness", slugify_category_id("health--fitness"))
+        self.assertEqual("a" * 60, slugify_category_id("a" * 70))
+        with self.assertRaises(ValueError):
+            slugify_category_id("!!!")
 
 
 if __name__ == "__main__":

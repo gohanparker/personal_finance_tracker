@@ -32,6 +32,7 @@ from scripts.local_ingestion import (
 from scripts.transaction_categories import (
     DEFAULT_CATEGORY_RULES,
     load_category_matcher,
+    slugify_category_id,
 )
 from scripts.up_bank import UP_SOURCE_SYSTEM
 
@@ -756,14 +757,14 @@ with st.sidebar:
         bounds = (min_date, max_date)
         previous_bounds = st.session_state.get(DATE_BOUNDS_KEY)
         current_range = st.session_state.get(DATE_RANGE_KEY)
-        if current_range is None or (
-            previous_bounds is not None and current_range == previous_bounds
-        ):
+        if current_range is None:
+            st.session_state[DATE_RANGE_KEY] = preset_range("last_week")
+        elif previous_bounds is not None and current_range == previous_bounds:
             st.session_state[DATE_RANGE_KEY] = bounds
         st.session_state[DATE_BOUNDS_KEY] = bounds
         selected_dates = st.date_input("Transaction dates", key=DATE_RANGE_KEY)
 
-        st.caption("Quick ranges (rolling windows ending today)")
+        st.caption("Quick ranges (rolling windows and previous calendar periods)")
         preset_columns = st.columns(2)
         for index, key in enumerate(DATE_PRESETS):
             label = DATE_PRESETS[key][0]
@@ -824,7 +825,12 @@ with overview_tab:
     col4.metric("Transactions", f"{len(filtered):,}")
 
     if filtered.empty:
-        st.info(f"Drop a bank CSV or PDF into {DATA_DIR / 'accounts'} to populate the dashboard.")
+        if all_transactions.empty:
+            st.info(
+                f"Drop a bank CSV or PDF into {DATA_DIR / 'accounts'} to populate the dashboard."
+            )
+        else:
+            st.info("No transactions match the selected filters.")
     else:
         chart_data = filtered.copy()
         chart_data["month"] = pd.to_datetime(chart_data["transaction_date"]).dt.to_period("M").dt.to_timestamp()
@@ -933,9 +939,13 @@ with overview_tab:
                 )
                 st.caption(
                     "Changing a category updates every current and future transaction "
-                    "with the same vendor. Vendor matching uses the counterparty, or the "
-                    "exact description when no counterparty is listed."
+                    "with the same vendor. Type an existing category or a new category "
+                    "name such as Pet Care (saved as pet_care). Vendor matching uses the "
+                    "counterparty, or the exact description when no counterparty is listed."
                 )
+                existing_categories = _category_options(all_transactions, DATA_DIR)
+                with st.expander("Existing categories"):
+                    st.write(" · ".join(f"`{name}`" for name in existing_categories))
                 editor_columns = [
                     "transaction_date",
                     "account_id",
@@ -958,36 +968,53 @@ with overview_tab:
                 editor_key = _category_editor_key(
                     selected_category, transaction_ids, editor_version
                 )
-                reassign_options = _category_options(all_transactions, DATA_DIR)
-                if selected_category not in reassign_options:
-                    reassign_options = sorted([*reassign_options, selected_category])
                 edited_data = st.data_editor(
                     editor_data,
                     key=editor_key,
                     hide_index=True,
                     disabled=[column for column in editor_columns if column != "category_id"],
                     column_config={
-                        "category_id": st.column_config.SelectboxColumn(
+                        "category_id": st.column_config.TextColumn(
                             "Category",
-                            options=reassign_options,
                             required=True,
-                            help="Choose a category for this vendor's transactions.",
+                            max_chars=60,
+                            help=(
+                                "Choose an existing category or type a new name. "
+                                "Names are saved as lowercase slugs, for example "
+                                "Pet Care becomes pet_care."
+                            ),
                         )
                     },
                     num_rows="fixed",
                 )
                 changes: list[tuple[str, str]] = []
+                invalid_message: str | None = None
                 if isinstance(edited_data, pd.DataFrame):
                     for position in range(min(len(editor_data), len(edited_data))):
                         raw_new = edited_data.iloc[position].get("category_id")
-                        new_category = (
-                            str(raw_new).strip().lower() if pd.notna(raw_new) else ""
-                        )
+                        if not pd.notna(raw_new):
+                            continue
+                        raw_text = str(raw_new).strip()
+                        if not raw_text:
+                            continue
                         original_category = (
                             str(editor_data.iloc[position]["category_id"]).strip().lower()
                         )
-                        if new_category and new_category != original_category:
+                        try:
+                            new_category = slugify_category_id(raw_text)
+                        except ValueError as exc:
+                            invalid_message = str(exc)
+                            break
+                        if new_category != original_category:
                             changes.append((transaction_ids[position], new_category))
+                if invalid_message is not None:
+                    st.session_state[CATEGORY_FLASH_KEY] = (
+                        "error",
+                        f"Could not update category: {invalid_message}",
+                    )
+                    st.session_state[CATEGORY_EDITOR_VERSION_KEY] = editor_version + 1
+                    st.cache_data.clear()
+                    st.rerun()
                 if changes:
                     try:
                         with st.spinner(
