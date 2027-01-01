@@ -9,8 +9,8 @@ DATE_PRESETS: dict[str, tuple[str, int | None]] = {
     "last_month": ("Last month", 30),
     "last_quarter": ("Last quarter", 90),
     "last_year": ("Last year", 365),
-    "last_calendar_month": ("Last calendar month", None),
-    "last_calendar_year": ("Last calendar year", None),
+    "last_calendar_month": ("Last cal month", None),
+    "last_calendar_year": ("Last cal year", None),
 }
 
 

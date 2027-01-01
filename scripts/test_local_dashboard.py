@@ -30,6 +30,7 @@ from scripts.local_ingestion import (
 
 DASHBOARD = Path(__file__).resolve().parent / "local_dashboard.py"
 DATE_RANGE_KEY = "finance_date_range"
+NEW_CATEGORY_OPTION = "__new_category__"
 AUTH_INPUT_LABELS = {"Username", "Password", "Confirm password"}
 TEST_PASSWORD = "a secure long password"
 OTHER_PASSWORD = "another secure long password"
@@ -242,8 +243,8 @@ class DatePresetTests(unittest.TestCase):
                 "Last month",
                 "Last quarter",
                 "Last year",
-                "Last calendar month",
-                "Last calendar year",
+                "Last cal month",
+                "Last cal year",
             ],
             [label for label, _ in DATE_PRESETS.values()],
         )
@@ -324,6 +325,19 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
     def metrics(self) -> dict[str, str]:
         return {metric.label: metric.value for metric in self.app.metric}
 
+    def heading(self) -> str:
+        self.assertEqual(1, len(self.app.title))
+        return self.app.title[0].value
+
+    def expected_heading(self, start: date, end: date) -> str:
+        if start == end:
+            date_range = start.strftime("%d %b %Y")
+        else:
+            date_range = (
+                f"{start.strftime('%d %b %Y')} – {end.strftime('%d %b %Y')}"
+            )
+        return f"Personal Finance · {date_range}"
+
     def category_chart_rows(self):
         charts = [
             chart
@@ -348,9 +362,12 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
 
     def test_quick_presets_update_date_range_and_metrics(self):
         bounds = (self.today - timedelta(days=120), self.today)
+        default_start = self.today - timedelta(days=6)
         self.assertEqual(
-            (self.today - timedelta(days=6), self.today),
-            self.sidebar_date_input().value,
+            (default_start, self.today), self.sidebar_date_input().value
+        )
+        self.assertEqual(
+            self.expected_heading(default_start, self.today), self.heading()
         )
         metrics = self.metrics()
         self.assertEqual("AUD 0.00", metrics["Income"])
@@ -368,10 +385,9 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
         }
         for key, (days_back, expenses, net, count, chart_total) in expected.items():
             self.click_preset(key)
-            self.assertEqual(
-                (self.today - timedelta(days=days_back), self.today),
-                self.sidebar_date_input().value,
-            )
+            start = self.today - timedelta(days=days_back)
+            self.assertEqual((start, self.today), self.sidebar_date_input().value)
+            self.assertEqual(self.expected_heading(start, self.today), self.heading())
             metrics = self.metrics()
             self.assertEqual("AUD 0.00", metrics["Income"])
             self.assertEqual(expenses, metrics["Expenses"])
@@ -381,9 +397,12 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
             self.assertEqual(chart_total, float(rows["amount"].sum()))
 
         self.click_preset("last_year")
+        last_year_start = self.today - timedelta(days=364)
         self.assertEqual(
-            (self.today - timedelta(days=364), self.today),
-            self.sidebar_date_input().value,
+            (last_year_start, self.today), self.sidebar_date_input().value
+        )
+        self.assertEqual(
+            self.expected_heading(last_year_start, self.today), self.heading()
         )
         metrics = self.metrics()
         self.assertEqual("AUD 2,500.00", metrics["Income"])
@@ -395,6 +414,7 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
 
         self.click_preset("all")
         self.assertEqual(bounds, self.sidebar_date_input().value)
+        self.assertEqual(self.expected_heading(*bounds), self.heading())
         self.assertEqual("4", self.metrics()["Transactions"])
         self.assertEqual(
             47.5, float(self.category_chart_rows()["amount"].sum())
@@ -406,6 +426,7 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
         self.sidebar_date_input().set_value((start, end)).run()
         self.assertEqual(0, len(self.app.exception))
         self.assertEqual((start, end), self.sidebar_date_input().value)
+        self.assertEqual(self.expected_heading(start, end), self.heading())
         metrics = self.metrics()
         self.assertEqual("AUD 0.00", metrics["Income"])
         self.assertEqual("AUD 42.00", metrics["Expenses"])
@@ -437,6 +458,7 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
                 self.assertEqual(
                     (start, end), self.sidebar_date_input().value
                 )
+                self.assertEqual(self.expected_heading(start, end), self.heading())
                 selected_amounts = [
                     float(amount)
                     for when, _description, amount in self.rows
@@ -464,12 +486,52 @@ class LocalDashboardDateFilterTests(unittest.TestCase):
         end = self.today + timedelta(days=2)
         self.sidebar_date_input().set_value((start, end)).run()
         self.assertEqual(0, len(self.app.exception))
+        self.assertEqual(self.expected_heading(start, end), self.heading())
         self.assertEqual("0", self.metrics()["Transactions"])
         messages = [item.value for item in self.app.info]
         self.assertTrue(
             any("No transactions match the selected filters." in value for value in messages)
         )
         self.assertFalse(any("Drop a bank CSV" in value for value in messages))
+
+    def test_login_resets_date_range_to_last_week(self):
+        self.click_preset("last_quarter")
+        self.assertEqual(
+            (self.today - timedelta(days=89), self.today),
+            self.sidebar_date_input().value,
+        )
+
+        logout_buttons = [
+            button for button in self.app.sidebar.button if button.label == "Log out"
+        ]
+        self.assertEqual(1, len(logout_buttons))
+        logout_buttons[0].click().run()
+        self.assertEqual(0, len(self.app.exception))
+        self.assertEqual("Log in", self.app.subheader[0].value)
+
+        self.app.text_input[0].input("alex")
+        self.app.text_input[1].input(TEST_PASSWORD)
+        login_buttons = [
+            button for button in self.app.button if button.label == "Log in"
+        ]
+        self.assertEqual(1, len(login_buttons))
+        login_buttons[0].click().run()
+        self.assertEqual(0, len(self.app.exception))
+        default_start = self.today - timedelta(days=6)
+        self.assertEqual(
+            (default_start, self.today), self.sidebar_date_input().value
+        )
+        self.assertEqual(
+            self.expected_heading(default_start, self.today), self.heading()
+        )
+        self.assertEqual("1", self.metrics()["Transactions"])
+
+        self.click_preset("last_month")
+        self.assertEqual(
+            (self.today - timedelta(days=29), self.today),
+            self.sidebar_date_input().value,
+        )
+        self.assertEqual("2", self.metrics()["Transactions"])
 
 
 class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
@@ -663,15 +725,34 @@ class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual("dining", category)
 
+    def new_category_form(self):
+        inputs = [
+            widget
+            for widget in self.app.text_input
+            if widget.label == "New category name"
+        ]
+        buttons = [
+            button
+            for button in self.app.button
+            if button.label == "Create category and assign"
+        ]
+        self.assertEqual(1, len(inputs))
+        self.assertEqual(1, len(buttons))
+        return inputs[0], buttons[0]
+
     def test_reassign_category_can_create_new_category_on_the_fly(self):
         self.select_chart_index(0)
         editor = self.drilldown_editor()
         self.app.session_state[editor.key] = {
-            "edited_rows": {0: {"category_id": "Pet Care"}},
+            "edited_rows": {0: {"category_id": NEW_CATEGORY_OPTION}},
             "added_rows": [],
             "deleted_rows": [],
         }
         self.app.run()
+        self.assertEqual(0, len(self.app.exception))
+        name_input, submit_button = self.new_category_form()
+        name_input.input("Pet Care")
+        submit_button.click().run()
         self.assertEqual(0, len(self.app.exception))
         self.assertTrue(
             any("Updated the category" in item.value for item in self.app.success)
@@ -699,14 +780,18 @@ class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
         self.select_chart_index(0)
         editor = self.drilldown_editor()
         self.app.session_state[editor.key] = {
-            "edited_rows": {0: {"category_id": "!!!"}},
+            "edited_rows": {0: {"category_id": NEW_CATEGORY_OPTION}},
             "added_rows": [],
             "deleted_rows": [],
         }
         self.app.run()
         self.assertEqual(0, len(self.app.exception))
+        name_input, submit_button = self.new_category_form()
+        name_input.input("!!!")
+        submit_button.click().run()
+        self.assertEqual(0, len(self.app.exception))
         self.assertTrue(
-            any("Could not update category" in item.value for item in self.app.error)
+            any("Could not create category" in item.value for item in self.app.error)
         )
         with duckdb.connect(str(self.settings.database_path), read_only=True) as connection:
             category = connection.execute(

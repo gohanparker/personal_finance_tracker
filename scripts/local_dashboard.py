@@ -77,6 +77,8 @@ CATEGORY_CHART_CONTEXT_KEY = "finance_category_chart_context"
 CATEGORY_CHART_LAST_INDICES_KEY = "finance_category_chart_last_indices"
 CATEGORY_EDITOR_VERSION_KEY = "finance_category_editor_version"
 CATEGORY_FLASH_KEY = "finance_category_flash"
+CATEGORY_NEW_OPTION = "__new_category__"
+CATEGORY_NEW_NAME_KEY = "finance_category_new_name"
 TRANSACTION_COLUMNS = [
     "transaction_id",
     "source_record_id",
@@ -115,7 +117,8 @@ IMPORT_COLUMNS = [
 ]
 
 
-st.title("Personal Finance")
+page_heading = st.empty()
+page_heading.title("Personal Finance")
 
 
 @st.cache_resource(show_spinner=False)
@@ -195,6 +198,11 @@ def _remember_signed_in(account: Account) -> None:
     _clear_auth_form_state()
 
 
+def _reset_date_range_to_default() -> None:
+    st.session_state[DATE_RANGE_KEY] = preset_range("last_week")
+    st.session_state.pop(DATE_BOUNDS_KEY, None)
+
+
 def _on_create_account() -> None:
     store = AccountStore(DATA_DIR, database_path=DATABASE_PATH)
     username = st.session_state.get(CREATE_USERNAME_KEY, "")
@@ -209,6 +217,7 @@ def _on_create_account() -> None:
         st.session_state[AUTH_ERROR_KEY] = exc.message
         return
     _remember_signed_in(account)
+    _reset_date_range_to_default()
 
 
 def _on_login() -> None:
@@ -219,6 +228,7 @@ def _on_login() -> None:
         account = store.load(username)
         if account is not None:
             _remember_signed_in(account)
+            _reset_date_range_to_default()
             return
     st.session_state[AUTH_ERROR_KEY] = "Incorrect username or password."
 
@@ -511,7 +521,7 @@ def _category_editor_key(
     category: str, transaction_ids: list[str], version: int
 ) -> str:
     digest = hashlib.sha256("\n".join(transaction_ids).encode("utf-8")).hexdigest()[:12]
-    return f"finance_category_editor_{category}_{digest}_{version}"
+    return f"finance_category_editor_v2_{category}_{digest}_{version}"
 
 
 def _save_category_changes(changes: list[tuple[str, str]]) -> tuple[int, str | None]:
@@ -797,6 +807,15 @@ if selected_account != "All":
     filtered = filtered[filtered["account_id"] == selected_account]
 if isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 2:
     start_date, end_date = sorted(selected_dates)
+    if isinstance(start_date, date) and isinstance(end_date, date):
+        if start_date == end_date:
+            heading_range = start_date.strftime("%d %b %Y")
+        else:
+            heading_range = (
+                f"{start_date.strftime('%d %b %Y')} – "
+                f"{end_date.strftime('%d %b %Y')}"
+            )
+        page_heading.title(f"Personal Finance · {heading_range}")
     dates = pd.to_datetime(filtered["transaction_date"], errors="coerce").dt.date
     filtered = filtered[(dates >= start_date) & (dates <= end_date)]
 
@@ -939,13 +958,14 @@ with overview_tab:
                 )
                 st.caption(
                     "Changing a category updates every current and future transaction "
-                    "with the same vendor. Type an existing category or a new category "
-                    "name such as Pet Care (saved as pet_care). Vendor matching uses the "
-                    "counterparty, or the exact description when no counterparty is listed."
+                    "with the same vendor. Choose a category below, or choose "
+                    "New category… to create one (for example Pet Care is saved as "
+                    "pet_care). Vendor matching uses the counterparty, or the exact "
+                    "description when no counterparty is listed."
                 )
-                existing_categories = _category_options(all_transactions, DATA_DIR)
-                with st.expander("Existing categories"):
-                    st.write(" · ".join(f"`{name}`" for name in existing_categories))
+                reassign_options = _category_options(all_transactions, DATA_DIR)
+                if selected_category not in reassign_options:
+                    reassign_options = sorted([*reassign_options, selected_category])
                 editor_columns = [
                     "transaction_date",
                     "account_id",
@@ -974,20 +994,25 @@ with overview_tab:
                     hide_index=True,
                     disabled=[column for column in editor_columns if column != "category_id"],
                     column_config={
-                        "category_id": st.column_config.TextColumn(
+                        "category_id": st.column_config.SelectboxColumn(
                             "Category",
+                            options=[*reassign_options, CATEGORY_NEW_OPTION],
                             required=True,
-                            max_chars=60,
+                            format_func=lambda value: (
+                                "New category…"
+                                if value == CATEGORY_NEW_OPTION
+                                else str(value)
+                            ),
                             help=(
-                                "Choose an existing category or type a new name. "
-                                "Names are saved as lowercase slugs, for example "
-                                "Pet Care becomes pet_care."
+                                "Choose a category, or choose New category… to create "
+                                "one for this vendor's transactions."
                             ),
                         )
                     },
                     num_rows="fixed",
                 )
                 changes: list[tuple[str, str]] = []
+                pending_new_positions: list[int] = []
                 invalid_message: str | None = None
                 if isinstance(edited_data, pd.DataFrame):
                     for position in range(min(len(editor_data), len(edited_data))):
@@ -1000,6 +1025,9 @@ with overview_tab:
                         original_category = (
                             str(editor_data.iloc[position]["category_id"]).strip().lower()
                         )
+                        if raw_text == CATEGORY_NEW_OPTION:
+                            pending_new_positions.append(position)
+                            continue
                         try:
                             new_category = slugify_category_id(raw_text)
                         except ValueError as exc:
@@ -1015,7 +1043,42 @@ with overview_tab:
                     st.session_state[CATEGORY_EDITOR_VERSION_KEY] = editor_version + 1
                     st.cache_data.clear()
                     st.rerun()
-                if changes:
+
+                ready_to_save = True
+                if pending_new_positions:
+                    pending_transaction_ids = [
+                        transaction_ids[position] for position in pending_new_positions
+                    ]
+                    st.markdown("**New category**")
+                    st.caption(
+                        "Enter a name to create it and assign it to the selected "
+                        "transaction(s). It will also apply to every current and future "
+                        "transaction from the same vendor. Pet Care is saved as pet_care."
+                    )
+                    suffix = f"{editor_key}_{pending_new_positions[0]}"
+                    with st.form(f"finance_new_category_form_{suffix}"):
+                        new_category_name = st.text_input(
+                            "New category name",
+                            key=f"{CATEGORY_NEW_NAME_KEY}_{suffix}",
+                            placeholder="e.g. Pet Care",
+                        )
+                        create_new_category = st.form_submit_button(
+                            "Create category and assign",
+                            type="primary",
+                        )
+                    ready_to_save = False
+                    if create_new_category:
+                        try:
+                            new_category = slugify_category_id(new_category_name)
+                        except ValueError as exc:
+                            st.error(f"Could not create category: {exc}")
+                        else:
+                            changes.extend(
+                                (transaction_id, new_category)
+                                for transaction_id in pending_transaction_ids
+                            )
+                            ready_to_save = True
+                if changes and ready_to_save:
                     try:
                         with st.spinner(
                             "Saving category changes and syncing connected data…",
