@@ -18,6 +18,10 @@ if str(REPO_ROOT) not in sys.path:
 from scripts import google_drive, up_bank
 from scripts.database_lock import DatabaseBusyError, exclusive_file_lock, open_database
 from scripts.database_sync import DatabaseSyncError, sync_database_copies
+from scripts.category_selection_summary import (
+    CATEGORY_DRILLDOWN_CONTAINER_KEY,
+    category_selection_summary_html,
+)
 from scripts.date_presets import DATE_PRESETS, preset_range
 from scripts.local_accounts import Account, AccountError, AccountStore
 from scripts.local_ingestion import (
@@ -988,29 +992,34 @@ with overview_tab:
                 editor_key = _category_editor_key(
                     selected_category, transaction_ids, editor_version
                 )
-                edited_data = st.data_editor(
-                    editor_data,
-                    key=editor_key,
-                    hide_index=True,
-                    disabled=[column for column in editor_columns if column != "category_id"],
-                    column_config={
-                        "category_id": st.column_config.SelectboxColumn(
-                            "Category",
-                            options=[*reassign_options, CATEGORY_NEW_OPTION],
-                            required=True,
-                            format_func=lambda value: (
-                                "New category…"
-                                if value == CATEGORY_NEW_OPTION
-                                else str(value)
-                            ),
-                            help=(
-                                "Choose a category, or choose New category… to create "
-                                "one for this vendor's transactions."
-                            ),
-                        )
-                    },
-                    num_rows="fixed",
-                )
+                with st.container(key=CATEGORY_DRILLDOWN_CONTAINER_KEY):
+                    edited_data = st.data_editor(
+                        editor_data,
+                        key=editor_key,
+                        hide_index=True,
+                        disabled=[column for column in editor_columns if column != "category_id"],
+                        column_config={
+                            "category_id": st.column_config.SelectboxColumn(
+                                "Category",
+                                options=[*reassign_options, CATEGORY_NEW_OPTION],
+                                required=True,
+                                format_func=lambda value: (
+                                    "New category…"
+                                    if value == CATEGORY_NEW_OPTION
+                                    else str(value)
+                                ),
+                                help=(
+                                    "Choose a category, or choose New category… to create "
+                                    "one for this vendor's transactions."
+                                ),
+                            )
+                        },
+                        num_rows="fixed",
+                    )
+                    st.html(
+                        category_selection_summary_html(selected_currency),
+                        unsafe_allow_javascript=True,
+                    )
                 changes: list[tuple[str, str]] = []
                 pending_new_positions: list[int] = []
                 invalid_message: str | None = None

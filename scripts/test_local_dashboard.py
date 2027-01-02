@@ -799,6 +799,30 @@ class LocalDashboardCategoryDrilldownTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual("groceries", category)
 
+    def test_drilldown_renders_running_sum_for_selected_cells(self):
+        self.select_chart_index(0)
+        summaries = [
+            element
+            for element in self.app.html
+            if "data-finance-selection-summary" in element.value
+        ]
+        self.assertEqual(1, len(summaries))
+        summary = summaries[0]
+        self.assertTrue(summary.proto.unsafe_allow_javascript)
+        self.assertIn('data-currency="AUD"', summary.value)
+        self.assertIn(
+            "st-key-finance_category_drilldown",
+            summary.value,
+        )
+
+        self.clear_chart_selection()
+        self.assertFalse(
+            any(
+                "data-finance-selection-summary" in element.value
+                for element in self.app.html
+            )
+        )
+
     def test_clear_selection_button_resets_drilldown(self):
         self.select_chart_index(0)
         clear_buttons = [button for button in self.app.button if button.label == "Clear selection"]
